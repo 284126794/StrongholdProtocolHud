@@ -172,6 +172,8 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         let keep_obs = (cur.obs_enabled, cur.obs_port);
         // 实况窗外观（ADR-0236）同样只由 save_live_appearance 维护
         let keep_live_appearance = cur.live_appearance.clone();
+        // 预设阵容（ADR-0244）只由 save_lineups 维护
+        let keep_lineups = cur.lineups.clone();
         *cur = config;
         cur.pet_pos = keep.0;
         cur.hud_pos = keep.1;
@@ -186,6 +188,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         cur.obs_enabled = keep_obs.0;
         cur.obs_port = keep_obs.1;
         cur.live_appearance = keep_live_appearance;
+        cur.lineups = keep_lineups;
         cur.save(&path)?;
     }
     Ok(())
@@ -289,6 +292,22 @@ fn save_live_appearance(
     let saved = cfg.save(&path);
     drop(cfg);
     let _ = app.emit("live-appearance", appearance);
+    saved
+}
+
+/// 预设阵容列表（ADR-0244）：落盘 + 广播 `lineups-updated`，信息窗编辑后实况窗实时同步。
+#[tauri::command]
+fn save_lineups(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    lineups: serde_json::Value,
+) -> Result<(), String> {
+    let path = state.config_path.clone();
+    let mut cfg = state.config.lock().unwrap();
+    cfg.lineups = lineups.clone();
+    let saved = cfg.save(&path);
+    drop(cfg);
+    let _ = app.emit("lineups-updated", lineups);
     saved
 }
 
@@ -989,6 +1008,7 @@ pub fn run() {
             player_chess_tiers,
             save_live_layout,
             save_live_appearance,
+            save_lineups,
             hud_set_hotkeys,
             hotkey_state,
             log_mark,

@@ -50,6 +50,8 @@ const hudStatusKernel = await import(new URL("../src/hudStatus.ts", import.meta.
 const obsFunKernel = await import(new URL("../src/obsFun.ts", import.meta.url).href);
 // 实况窗外观的默认值 / 归一化 / CSS 变量（ADR-0236）
 const liveAppearanceKernel = await import(new URL("../src/liveAppearance.ts", import.meta.url).href);
+// 阵容预设与按本局禁用自动推荐纯内核（ADR-0244）
+const lineupModelKernel = await import(new URL("../src/lineupModel.ts", import.meta.url).href);
 
 // ── 1. 窗口：实况窗 + 信息窗 + 覆盖层（ADR-0091）──
 const conf = JSON.parse(read("src-tauri", "tauri.conf.json"));
@@ -161,16 +163,16 @@ const sectionsBlock = sectionsSrc.slice(
   sectionsSrc.indexOf("export function groupOfLabel"),
 );
 const ids = [...sectionsBlock.matchAll(/id:\s*"([a-z]+)"/g)].map((m) => m[1]);
-const SEVEN = ["status", "bonds", "bounty", "output", "enemies", "chess", "records", "debug"];
-const LIVE_IDS = ["status", "bonds", "bounty", "output"];
-const INFO_IDS = ["enemies", "chess", "records", "debug"];
+const TEN = ["status", "bonds", "lineup", "bounty", "output", "enemies", "chess", "records", "lineups", "debug"];
+const LIVE_IDS = ["status", "bonds", "lineup", "bounty", "output"];
+const INFO_IDS = ["enemies", "chess", "records", "lineups", "debug"];
 const groupOfId = (id) =>
   new RegExp(`id: "${id}"[\\s\\S]{0,240}?group: "(live|info)"`).exec(sectionsSrc)?.[1];
-check("台账里有八块，渲染顺序与 id 对得上", JSON.stringify(ids) === JSON.stringify(SEVEN), ids.join(","));
+check("台账里有十块，渲染顺序与 id 对得上", JSON.stringify(ids) === JSON.stringify(TEN), ids.join(","));
 check(
-  "八块按 4 / 4 分给实况窗（游戏状态 / 盟约 / 悬赏 / 输出）与信息窗（图鉴 / 记录 / 转储）",
+  "十块按 5 / 5 分给实况窗（游戏状态 / 盟约 / 阵容推荐 / 悬赏 / 输出）与信息窗（图鉴 / 记录 / 阵容编辑 / 转储）",
   LIVE_IDS.every((id) => groupOfId(id) === "live") && INFO_IDS.every((id) => groupOfId(id) === "info"),
-  SEVEN.map((id) => `${id}=${groupOfId(id)}`).join(" "),
+  TEN.map((id) => `${id}=${groupOfId(id)}`).join(" "),
 );
 check(
   "hud.rs 的两个窗口常量与台账同源；PaneKind / 浮窗 / 收起那一套彻底没了",
@@ -181,8 +183,8 @@ check(
     !/PaneKind|PANE_LAST_H|PANE_FOLDED|PANE_FOLD_H|reconcile_panes|dock_pane/.test(hudRs),
 );
 check(
-  "每一块都在 HudApp 里由 showsHere(id) 分窗渲染（八块一个不少）",
-  SEVEN.every((id) => new RegExp(`showsHere\\('${id}'\\)`).test(hudSrc)),
+  "每一块都在 HudApp 里由 showsHere(id) 分窗渲染（十块一个不少）",
+  TEN.every((id) => new RegExp(`showsHere\\('${id}'\\)`).test(hudSrc)),
 );
 check(
   "信息窗：根元素铺满且自己不滚，滚动在 .ia-body 里（ADR-0092 §2）",
@@ -200,18 +202,20 @@ check(
     !/startResizeDragging/.test(hudSrc),
 );
 check(
-  "信息窗壳层：应用栏 / 分段 Tab / 工具栏 / 内容区（ADR-0092）",
+  "信息窗壳层：应用栏 / 分段 Tab / 工具栏 / 内容区（ADR-0092 / ADR-0244）",
   /class="ia-bar"/.test(hudSrc) &&
     /class="ia-tabs"/.test(hudSrc) &&
     /class="ia-tools"/.test(hudSrc) &&
     /infoTab === 'enemies'/.test(hudSrc) &&
     /infoTab === 'chess'/.test(hudSrc) &&
     /infoTab === 'records'/.test(hudSrc) &&
+    /infoTab === 'lineups'/.test(hudSrc) &&
     /infoTab === 'dump'/.test(hudSrc),
 );
 check(
-  "Tab 台账：三个常驻 + 转储只在开发构建出现（ADR-0092 §3 / 设置不占 Tab，见 ADR-0142）",
+  "Tab 台账：四个常驻（含右侧阵容编辑）+ 转储只在开发构建出现（ADR-0092 §3 / ADR-0142 / ADR-0244）",
   /devOnly: true/.test(hudSrc) &&
+    /\{ id: "lineups", label: "阵容编辑" \}/.test(hudSrc) &&
     !/\{ id: "settings"/.test(hudSrc) &&
     /filter\(\(t\) => !t\.devOnly \|\| DEV_BUILD\)/.test(hudSrc) &&
     /infoTab === 'dump' && DEV_BUILD/.test(hudSrc),
@@ -292,9 +296,9 @@ check(
       .matchAll(/id: "([a-z]+)"/g),
   ].map((m) => m[1]);
   check(
-    "实况窗卡片台账：六张按渲染顺序（ADR-0143 / 0176）",
+    "实况窗卡片台账：七张按渲染顺序（ADR-0143 / 0176 / 0244）",
     JSON.stringify(liveIds) ===
-      JSON.stringify(["boss", "bonds", "rounds", "mobs", "output", "bounty"]) &&
+      JSON.stringify(["boss", "bonds", "lineup", "rounds", "mobs", "output", "bounty"]) &&
       /export const LIVE_WIDTH_DEFAULT = 320;/.test(sections) &&
       /export const LIVE_WIDTH_MIN = 260;/.test(sections) &&
       /export const LIVE_WIDTH_MAX = 480;/.test(sections) &&
@@ -6678,6 +6682,243 @@ check(
       /下哪个/.test(notes) &&
       /SHA256SUMS\.txt/.test(notes) &&
       /风险自担/.test(notes),
+  );
+}
+
+// ── 阵容预设与按本局禁用自动推荐（ADR-0244）──
+{
+  const {
+    autoLineupName,
+    bannedCharIdsFromNet,
+    evaluateLineup,
+    formatExclusionSummary,
+    formatTriggeredCeiling,
+    isLineupBanReady,
+    normalizeLineupPresets,
+    recommendLineups,
+  } = lineupModelKernel;
+  const { createChessResolver } = chessIdentityKernel;
+
+  // 1) 归一化与默认起名
+  const normalized = normalizeLineupPresets([
+    {
+      id: "dup",
+      name: " 叙谢 ",
+      tier: "T0",
+      requiredBonds: ["siracusaShip", "siracusaShip"],
+      bondGroups: [{ need: 5, bondIds: ["raidShip", "preciShip"] }],
+      members: [
+        { charId: "char_1028_texas2", required: true, elite: true },
+        { charId: "char_1028_texas2", required: false },
+      ],
+      memberGroups: [{ need: 0, members: [{ charId: "char_103_angel" }, { charId: "char_430_fartth" }] }],
+      ceilingRules: [{ id: "c1", bondIds: ["kjeragShip"], charIds: [], drop: 9, note: "转纯叙拉古" }],
+      bandIds: ["band_1", "band_1"],
+      notes: "前期稳血\r\n后期转精锐",
+    },
+    {
+      id: "dup",
+      name: "",
+      tier: "BAD",
+    },
+  ]);
+  check(
+    "阵容预设归一化（ADR-0244）：去重 id、夹取任选 need 与降档上限、清理重复条目",
+    normalized.length === 2 &&
+      normalized[0].id === "dup" &&
+      normalized[1].id === "dup_2" &&
+      normalized[1].tier === "T1" &&
+      normalized[1].name === "未命名阵容" &&
+      normalized[0].requiredBonds.length === 1 &&
+      normalized[0].bondGroups[0].need === 2 &&
+      normalized[0].members.length === 1 &&
+      normalized[0].memberGroups[0].need === 1 &&
+      normalized[0].ceilingRules[0].drop === 4 &&
+      normalized[0].notes === "前期稳血\n后期转精锐" &&
+      autoLineupName(
+        { name: "", requiredBonds: ["siracusaShip", "kjeragShip"], bondGroups: [] },
+        (id) => (id === "siracusaShip" ? "叙拉古" : "谢拉格"),
+      ) === "叙拉古 · 谢拉格",
+    JSON.stringify(normalized),
+  );
+
+  // 2) 个人禁用干员解析：802 空表返回 null（仅按盟约筛），300 含普通棋子与 DIY 映射解出 charId
+  const resolver = createChessResolver({
+    charChesses: [
+      { chessId: "chess_char_5_01_a", identifier: 101, tier: 5, isGolden: false, charId: "char_1028_texas2", charName: "缄默德克萨斯", status: { evolvePhase: "PHASE_2", charLevel: 50, skillLevel: 7, favorPoint: 0, equipLevel: 0 }, upgradeChessId: null, upgradeNum: 3, bondIds: ["siracusaShip"], bondNames: ["叙拉古"], garrisonIds: [], chessType: "NORMAL", defaultUniEquipId: null, shopLevelSortId: 1, isHidden: false, isDiy: false, defaultSkillIndex: 0, backupCharId: null, backupCharName: null, backupCharPotRank: null },
+      { chessId: "chess_char_6_diy1_a", identifier: 205, tier: 6, isGolden: false, charId: null, charName: null, status: { evolvePhase: "PHASE_2", charLevel: 60, skillLevel: 7, favorPoint: 0, equipLevel: 0 }, upgradeChessId: null, upgradeNum: 3, bondIds: [], bondNames: [], garrisonIds: [], chessType: "DIY", defaultUniEquipId: null, shopLevelSortId: 1, isHidden: false, isDiy: true, defaultSkillIndex: 0, backupCharId: null, backupCharName: null, backupCharPotRank: null },
+    ],
+    trapChesses: [],
+    operators: [{ id: "char_4116_blkkgt", name: "锏" }],
+    players: [
+      { index: 1, diy: [] },
+      { index: 2, diy: [{ chessId: "chess_char_6_diy1_a", charId: "char_4116_blkkgt" }] },
+    ],
+  });
+  const early802 = bannedCharIdsFromNet(
+    [{ index: 2, bannedUnits: [] }],
+    2,
+    resolver,
+  );
+  const full300 = bannedCharIdsFromNet(
+    [
+      { index: 1, bannedUnits: [{ bondId: "siracusaShip", chessIdentifiers: [101] }] },
+      { index: 2, bannedUnits: [{ bondId: "kjeragShip", chessIdentifiers: [205] }] },
+    ],
+    2,
+    resolver,
+  );
+  check(
+    "个人禁人表解析（ADR-0244 §3.1）：802 空表返 null，300 按本席 selfIndex 结合 DIY 解出 charId",
+    early802 === null &&
+      full300 !== null &&
+      full300.has("char_4116_blkkgt") &&
+      !full300.has("char_1028_texas2") &&
+      !isLineupBanReady({ bannedBonds: [], bannedCharIds: null }) &&
+      isLineupBanReady({ bannedBonds: ["yanShip"], bannedCharIds: null }),
+  );
+
+  // 3) 排除、上限变化降档与同梯度保序
+  const presets = normalizeLineupPresets([
+    {
+      id: "siracusa_kjerag",
+      name: "叙谢体系",
+      tier: "T0",
+      requiredBonds: ["siracusaShip"],
+      ceilingRules: [
+        {
+          id: "kjerag_cap",
+          bondIds: ["kjeragShip"],
+          charIds: ["char_4116_blkkgt"],
+          drop: 1,
+          note: "无谢拉格转纯叙拉古",
+        },
+      ],
+      members: [
+        { charId: "char_4065_judge", required: true, elite: true },
+        { charId: "char_4116_blkkgt", required: false },
+      ],
+      bandIds: ["band_1"],
+      notes: "开局抓叙拉古",
+    },
+    {
+      id: "yan_raid",
+      name: "炎突袭",
+      tier: "T1",
+      requiredBonds: ["yanShip"],
+      bondGroups: [{ need: 1, bondIds: ["raidShip", "preciShip"] }],
+      members: [{ charId: "char_2024_chyue", required: true }],
+    },
+    {
+      id: "victoria_core",
+      name: "维多利亚",
+      tier: "T0",
+      requiredBonds: ["victoriaShip"],
+      memberGroups: [
+        {
+          need: 2,
+          required: true,
+          members: [{ charId: "char_a" }, { charId: "char_b" }],
+        },
+      ],
+    },
+    {
+      id: "egir_stable",
+      name: "阿戈尔",
+      tier: "T1",
+      requiredBonds: ["egirShip"],
+    },
+  ]);
+
+  // 场景 A：叙拉古可用、谢拉格被禁；维多利亚被禁；炎与突袭可用；阿戈尔可用
+  // 预期：
+  //   - victoria_core 因必需盟约被禁 → 排除
+  //   - siracusa_kjerag 未被排除，但谢拉格缺失触发上限降档 1 档（T0 -> T1），排在同为 T1 的预设最前（order=0 < order=1 < order=3）
+  const resA = recommendLineups(presets, {
+    bannedBonds: ["kjeragShip", "victoriaShip", "preciShip"],
+    bannedCharIds: new Set(["char_4116_blkkgt"]),
+  });
+  const skEval = resA.available.find((x) => x.preset.id === "siracusa_kjerag");
+  const vicEval = resA.all.find((x) => x.preset.id === "victoria_core");
+  const look = {
+    bondName: (id) => ({ siracusaShip: "叙拉古", kjeragShip: "谢拉格", victoriaShip: "维多利亚" }[id] ?? id),
+    charName: (id) => ({ char_4116_blkkgt: "锏", char_2024_chyue: "重岳" }[id] ?? id),
+  };
+  check(
+    "上限变化降档与优先级排序（ADR-0244 §3.2）：有叙拉古缺谢拉格不排除、T0 降为 T1，同梯度按预设顺序排",
+    resA.available.map((x) => x.preset.id).join(",") === "siracusa_kjerag,yan_raid,egir_stable" &&
+      skEval?.effectiveTier === "T1" &&
+      skEval?.totalDrop === 1 &&
+      skEval?.bannedOptionalChars.includes("char_4116_blkkgt") &&
+      formatTriggeredCeiling(skEval.triggeredCeilings[0], look) ===
+        "缺 谢拉格、锏（-1档） · 无谢拉格转纯叙拉古" &&
+      vicEval?.excluded === true &&
+      formatExclusionSummary(vicEval, look) === "禁盟约 维多利亚",
+    JSON.stringify(resA.available.map((x) => `${x.preset.id}:${x.effectiveTier}`)),
+  );
+
+  // 场景 B：必要干员或任选组不达标时排除；当 bannedCharIds === null 时只按盟约筛、不误排除必要干员
+  const resOnlyBond = evaluateLineup(presets[1], {
+    bannedBonds: [],
+    bannedCharIds: null,
+  });
+  const resCharBanned = evaluateLineup(presets[1], {
+    bannedBonds: [],
+    bannedCharIds: new Set(["char_2024_chyue"]),
+  });
+  const resGroupShort = evaluateLineup(presets[2], {
+    bannedBonds: [],
+    bannedCharIds: new Set(["char_b"]),
+  });
+  check(
+    "必要干员与任选组判定（ADR-0244 §3.1/§3.2）：仅盟约就绪时不误杀干员，个人禁人表就绪后精确排除",
+    !resOnlyBond.excluded &&
+      resCharBanned.excluded &&
+      resCharBanned.blockedRequiredChars.includes("char_2024_chyue") &&
+      resGroupShort.excluded &&
+      resGroupShort.blockedMemberGroups.includes(0),
+  );
+
+  // 4) 前后端配置、广播与界面边界接线
+  const cfgRs = read("src-tauri", "src", "config.rs");
+  const libRs = read("src-tauri", "src", "lib.rs");
+  const apiTs = read("src", "api.ts");
+  const typesTs = read("src", "types.ts");
+  const storeTs = read("src", "configStore.ts");
+  const lineupTabVue = read("src", "components", "LineupTab.vue");
+  const adr0244 = read("docs/adr", "0244-lineup-presets-and-ban-recommendations.md");
+  const stripHtmlComments = (s) => s.replace(/<!--[\s\S]*?-->/g, "");
+  const liveLineupBlock = stripHtmlComments(
+    hudSrc.slice(
+      hudSrc.indexOf('class="hud-lineup ia-section"'),
+      hudSrc.indexOf('class="hud-status ia-section"'),
+    ),
+  );
+  const lineupTabTpl = stripHtmlComments(
+    lineupTabVue.slice(lineupTabVue.indexOf("<template>"), lineupTabVue.indexOf("<style")),
+  );
+  check(
+    "阵容预设持久化与广播接线（ADR-0244 §2）：Config.lineups + save_config keep + save_lineups + lineups-updated",
+    /pub lineups: Value,/.test(cfgRs) &&
+      /lineups: Value::Null,/.test(cfgRs) &&
+      /let keep_lineups = cur\.lineups\.clone\(\);/.test(libRs) &&
+      /cur\.lineups = keep_lineups;/.test(libRs) &&
+      /fn save_lineups\(/.test(libRs) &&
+      /app\.emit\("lineups-updated", lineups\)/.test(libRs) &&
+      /save_lineups,/.test(libRs) &&
+      /lineups\?: LineupPreset\[\] \| null;/.test(typesTs) &&
+      /lineups: null,/.test(storeTs) &&
+      /invoke<void>\("save_lineups", \{ lineups \}\)/.test(apiTs) &&
+      /listen<LineupPreset\[\] \| null>\("lineups-updated"/.test(hudSrc) &&
+      /ADR-0244/.test(adr0244),
+  );
+  check(
+    "实况窗阵容推荐卡边界（ADR-0244 §4）：仅桌面实况窗渲染（!IS_OBS）、DOM 内自绘下拉（无原生 <select>）、遵守 ADR-0063",
+    /showsHere\('lineup'\) && !IS_OBS && liveCardOn\('lineup'\)/.test(hudSrc) &&
+      /role="listbox"/.test(liveLineupBlock) &&
+      !/<select\b/.test(liveLineupBlock) &&
+      !/点一下|点击|抓包 300|ADR-0244/.test(lineupTabTpl) &&
+      !/点一下|点击|抓包 300|ADR-0244/.test(liveLineupBlock),
   );
 }
 

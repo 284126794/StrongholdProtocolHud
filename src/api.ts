@@ -1,6 +1,7 @@
 import { invoke } from "./runtime";
 import type { CameraProjectionState } from "./cameraProjection";
 import type { HudRun } from "./hudModel";
+import type { LineupPreset } from "./lineupModel";
 import type { LiveRounds, NetState } from "./liveRounds";
 import type { HistoryIndex, MatchFile } from "./matchHistory";
 import type { Config, HotkeySpec } from "./types";
@@ -285,6 +286,11 @@ export const api = {
    */
   saveLiveAppearance: (appearance: LiveAppearance) =>
     invoke<void>("save_live_appearance", { appearance }),
+  /**
+   * 预设阵容列表（ADR-0244）：Rust 落盘后广播 `lineups-updated`，信息窗与实况窗同步更新。
+   */
+  saveLineups: (lineups: LineupPreset[]) =>
+    invoke<void>("save_lineups", { lineups }),
   /** 两条热键此刻各自登记上了没有（`false` = 被别的程序占着；ADR-0144） */
   hotkeyState: () => invoke<{ toggle: boolean; shot: boolean }>("hotkey_state"),
   /** OBS 浏览器源（ADR-0226）：当前状态 / 改开关与端口（立即启停，落盘） */

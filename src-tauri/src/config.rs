@@ -61,6 +61,9 @@ pub struct Config {
     // 显示方式 / 密度。形状由前端 `src/liveAppearance.ts` 拥有；写入口是补丁命令
     // `save_live_appearance`（落盘 + 广播 `live-appearance`）。缺省 Null = 默认观感。
     pub live_appearance: Value,
+    // 卫戍协议 HUD · 预设阵容列表（ADR-0244）：形状由前端 `src/lineupModel.ts` 的
+    // `LineupPreset[]` 拥有；写入口是补丁命令 `save_lineups`（落盘 + 广播 `lineups-updated`）。
+    pub lineups: Value,
     // 卫戍协议 HUD · 记录页「我方输出」用哪一档（ADR-0204 §17）：
     // `false`（默认）= 对领袖（上行 `341` 逐击）；`true` = 客户端统计的总输出（含小怪）。
     pub record_output_total: bool,
@@ -116,6 +119,7 @@ impl Default for Config {
             live_cards: Value::Null,
             hotkeys: Value::Null,
             live_appearance: Value::Null,
+            lineups: Value::Null,
             record_output_total: false,
             info_exit_confirm: true,
             obs_enabled: false,
@@ -165,6 +169,23 @@ mod tests {
         assert_eq!(
             c.live_appearance.get("cardStyle").and_then(|v| v.as_str()),
             Some("outline")
+        );
+    }
+
+    /// 预设阵容列表缺省为 Null（前端归一化为空数组），写入结构原样往返（ADR-0244）。
+    #[test]
+    fn lineups_defaults_to_null_and_roundtrips() {
+        assert!(Config::default().lineups.is_null());
+        let c: Config =
+            serde_json::from_str(r#"{"lineups":[{"id":"l1","name":"叙拉古","tier":"T0"}]}"#)
+                .unwrap();
+        assert_eq!(
+            c.lineups
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|x| x.get("name"))
+                .and_then(|v| v.as_str()),
+            Some("叙拉古")
         );
     }
 }

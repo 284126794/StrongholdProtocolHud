@@ -1,15 +1,25 @@
+import type { HudState, ObsStatus, RouteOverlayState, SelfCheck } from "./api";
+import type { HudRun } from "./hudModel";
+import { normalizeLineupPresets, type LineupPreset } from "./lineupModel";
+import type { LiveRounds, NetState } from "./liveRounds";
+import type { Config } from "./types";
+
 /**
- * 纯浏览器预览（没有 Tauri internals 时）。
+ * 纯浏览器预览（没有 Tauri internals 且非 OBS 浏览器源时）。
  *
- * 根仓那份 35 KB 的 `browserPreview.ts` 会给十个窗口造全套假 internals + demo 数据；
- * HUD 独立之后只需要先回答一件事：**现在是不是在浏览器里**（HudApp 用它决定要不要等
- * `hud-opened` 事件、要不要直接读数据）。
- *
- * 完整的 HUD 预览（假 `get_config` / `rounds_state` / demo 数据）留给后面再补 ——
- * 窗口与命令都齐了之后，照搬根仓那份的 HUD 部分是机械工作。
+ * 解决两件事：
+ *   1. 在 Linux 或无 Tauri 壳子的开发环境下，直接 `pnpm dev` 打开 `?window=hud-info` 与
+ *      `?window=hud` 即可完整交互「阵容编辑 / 阵容推荐 / 图鉴」等全部界面；
+ *   2. 通过 `localStorage` + `BroadcastChannel` 持久化与跨标签页实时同步预设阵容和实况外观，
+ *      在 Windows 桌面 Tauri（有 `__TAURI_INTERNALS__`）与 OBS 浏览器源（`__SPH_OBS__`）中完全不介入。
  */
+
+const STORAGE_KEY = "sph_preview_config_v1";
+const CHANNEL_NAME = "sph-preview-bus";
+
 export function isPreviewRuntime(): boolean {
-  return !("__TAURI_INTERNALS__" in window);
+  const w = window as unknown as { __TAURI_INTERNALS__?: unknown; __SPH_OBS__?: boolean };
+  return w.__SPH_OBS__ !== true && !("__TAURI_INTERNALS__" in window);
 }
 
 /** 纯浏览器预览里的窗口 label（`?window=hud-info` 看信息窗，默认实况窗）；拿不到就按实况窗算 */
@@ -19,4 +29,505 @@ export function previewLabel(): string {
   } catch {
     return "hud";
   }
+}
+
+/** 预览开箱演示阵容：展示 T0~T2 梯度、盟约任选组、干员任选组、上限降档与 Ban 位排除 */
+const DEMO_LINEUPS: LineupPreset[] = [
+  {
+    id: "demo_siracusa_kjerag",
+    name: "叙谢双核",
+    tier: "T0",
+    requiredBonds: ["siracusaShip"],
+    bondGroups: [],
+    members: [
+      { charId: "char_1038_whitw2", required: true, elite: true },
+      { charId: "char_4065_judge", required: true, elite: true },
+      { charId: "char_4037_demetr" },
+      { charId: "char_358_lisa" },
+      { charId: "char_427_vigil" },
+      { charId: "char_1045_svash2" },
+    ],
+    memberGroups: [],
+    ceilingRules: [
+      {
+        id: "ceil_kjerag",
+        bondIds: ["kjeragShip"],
+        charIds: ["char_1045_svash2"],
+        drop: 1,
+        note: "无谢拉格转纯叙拉古，高阶抓铃兰与贝洛内补输出",
+      },
+    ],
+    bandIds: ["band_siracusa", "band_gain"],
+    notes:
+      "1-4 回合抓伺夜、忍冬、复奏叠叙拉古层数稳血。\n5 回合升本找斥罪与贝洛内，后期追荒芜拉普兰德精锐；若谢拉格被禁则放弃谢拉格挂件转 6 叙拉古。",
+  },
+  {
+    id: "demo_yan_raid",
+    name: "炎·突袭速攻",
+    tier: "T1",
+    requiredBonds: ["yanShip"],
+    bondGroups: [{ need: 1, bondIds: ["raidShip", "preciShip"] }],
+    members: [
+      { charId: "char_1040_blaze2", required: true, elite: true },
+      { charId: "char_2025_shu", required: true, elite: true },
+      { charId: "char_322_lmlee" },
+      { charId: "char_2026_yu" },
+    ],
+    memberGroups: [
+      {
+        need: 1,
+        required: true,
+        members: [{ charId: "char_4222_taraxa" }, { charId: "char_325_bison" }],
+      },
+    ],
+    ceilingRules: [],
+    bandIds: ["band_yan", "band_yan2"],
+    notes:
+      "前期留炎低阶棋子尽快开 3 炎叠层，中期补余与老鲤稳住经济，高阶追烛煌与黍精锐成型。",
+  },
+  {
+    id: "demo_egir",
+    name: "阿戈尔深海稳血",
+    tier: "T2",
+    requiredBonds: ["egirShip"],
+    bondGroups: [],
+    members: [
+      { charId: "char_1012_skadi2", required: true, elite: true },
+      { charId: "char_4145_ulpia", required: true, elite: true },
+      { charId: "char_474_glady" },
+      { charId: "char_1023_ghost2" },
+    ],
+    memberGroups: [],
+    ceilingRules: [],
+    bandIds: ["band_egir", "band_clementia"],
+    notes:
+      "前中期优先歌蕾蒂娅 + 幽灵鲨稳住正面阻挡，后期补乌尔比安与浊心斯卡蒂拉高承伤与爆发上限。",
+  },
+  {
+    id: "demo_victoria",
+    name: "维多利亚速推",
+    tier: "T0",
+    requiredBonds: ["victoriaShip"],
+    bondGroups: [],
+    members: [
+      { charId: "char_1019_siege2", required: true, elite: true },
+      { charId: "char_1042_phatm2", required: true },
+      { charId: "char_4072_ironmn" },
+      { charId: "char_1034_jesca2" },
+    ],
+    memberGroups: [],
+    ceilingRules: [],
+    bandIds: ["band_victoria"],
+    notes: "维多利亚开局快速滚雪球，中后期补维娜与酒神成型。",
+  },
+];
+
+const DEMO_BANNED_BONDS = [
+  "kjeragShip",
+  "victoriaShip",
+  "kazimierzShip",
+  "ursusShip",
+  "iberiaShip",
+  "preciShip",
+  "skillfulShip",
+  "steadShip",
+  "visiShip",
+  "miraShip",
+];
+
+const DEMO_RUN: HudRun = {
+  round: 4,
+  bossId: "boss_1",
+  battlefieldNo: "03",
+  enemyTypes: ["FLY", "TIMES", "ELEMENT"],
+  bannedBonds: [...DEMO_BANNED_BONDS],
+  bountyKeys: [],
+  battleSig: "preview-sig",
+};
+
+function defaultConfig(): Config {
+  return {
+    alwaysOnTop: true,
+    hudRun: { ...DEMO_RUN, enemyTypes: [...DEMO_RUN.enemyTypes], bannedBonds: [...DEMO_RUN.bannedBonds] },
+    hudPos: null,
+    hudInfoPos: null,
+    hudInfoSize: null,
+    liveWidth: 320,
+    liveCards: null,
+    liveAppearance: null,
+    lineups: JSON.parse(JSON.stringify(DEMO_LINEUPS)) as LineupPreset[],
+    hotkeys: null,
+    act3StageCalibrations: null,
+    chessBonus: {},
+    recordOutputTotal: false,
+    infoExitConfirm: true,
+    obsEnabled: false,
+    obsPort: 17310,
+  };
+}
+
+let cachedConfig: Config | null = null;
+
+function loadPreviewConfig(): Config {
+  if (cachedConfig) return cachedConfig;
+  const base = defaultConfig();
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Config>;
+      cachedConfig = {
+        ...base,
+        ...parsed,
+        lineups:
+          parsed.lineups !== undefined
+            ? normalizeLineupPresets(parsed.lineups)
+            : base.lineups,
+      };
+      return cachedConfig;
+    }
+  } catch {
+    /* 损坏的 localStorage 忽略并退回默认 */
+  }
+  cachedConfig = base;
+  return cachedConfig;
+}
+
+function savePreviewConfig(next: Config): void {
+  cachedConfig = next;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    /* 无痕模式或配额不足时仅存内存 */
+  }
+}
+
+type Listener = (payload: unknown) => void;
+const listeners = new Map<string, Set<Listener>>();
+let channel: BroadcastChannel | null = null;
+
+function emitLocal(event: string, payload: unknown): void {
+  const set = listeners.get(event);
+  if (!set) return;
+  for (const fn of [...set]) {
+    try {
+      fn(payload);
+    } catch (e) {
+      console.error(`[preview] ${event}`, e);
+    }
+  }
+}
+
+function ensureChannel(): BroadcastChannel | null {
+  if (channel || typeof BroadcastChannel === "undefined") return channel;
+  channel = new BroadcastChannel(CHANNEL_NAME);
+  channel.onmessage = (ev: MessageEvent<{ event?: string; payload?: unknown }>) => {
+    const data = ev.data;
+    if (!data?.event) return;
+    const cfg = loadPreviewConfig();
+    if (data.event === "lineups-updated") cfg.lineups = normalizeLineupPresets(data.payload);
+    if (data.event === "live-appearance") cfg.liveAppearance = (data.payload as Config["liveAppearance"]) ?? null;
+    if (data.event === "live-layout" && data.payload && typeof data.payload === "object") {
+      const p = data.payload as { width?: number | null; cards?: Config["liveCards"] };
+      cfg.liveWidth = p.width ?? null;
+      cfg.liveCards = p.cards ?? null;
+    }
+    emitLocal(data.event, data.payload);
+  };
+  return channel;
+}
+
+function broadcast(event: string, payload: unknown): void {
+  emitLocal(event, payload);
+  try {
+    ensureChannel()?.postMessage({ event, payload });
+  } catch {
+    /* ignore */
+  }
+}
+
+function demoNetState(): NetState {
+  const custom = (window as unknown as { __SPH_PREVIEW_NET__?: NetState }).__SPH_PREVIEW_NET__;
+  if (custom) return custom;
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    running: true,
+    bounty: null,
+    scene: {
+      modeId: "mode_multi_abyss",
+      stageId: "act3autochess_m03",
+      bossId: "boss_1",
+      hiddenBossId: "boss_8",
+      stageSeed: 20261224,
+      selfIndex: 1,
+      bannedBonds: [...DEMO_BANNED_BONDS],
+      enemyTypes: ["FLY", "TIMES", "ELEMENT"],
+      players: [
+        {
+          index: 1,
+          uid: "100001",
+          bandId: "band_siracusa",
+          nick: "预览博士",
+          bannedUnits: [
+            // 与预览转换脚本的棋子编号约定一致时可解析对应干员；其余走盟约级筛选
+            { bondId: "kjeragShip", chessIdentifiers: [9001] },
+            { bondId: "victoriaShip", chessIdentifiers: [9002] },
+          ],
+          diy: [],
+        },
+      ],
+      state: 3,
+      round: 4,
+      gotAt: nowSec - 15,
+      src: "preview",
+    },
+    stats: {
+      frames: 12,
+      syncs: 1,
+      streams: 1,
+      pkts: 64,
+      ours: 1,
+      lastError: "",
+      lastStream: "preview",
+      bound: "loopback",
+      bountySyncs: 0,
+    },
+    port: 6101,
+    endedAt: 0,
+  };
+}
+
+function demoLiveRounds(): LiveRounds {
+  const custom = (window as unknown as { __SPH_PREVIEW_LIVE__?: LiveRounds }).__SPH_PREVIEW_LIVE__;
+  if (custom) return custom;
+  return {
+    phase: "live",
+    running: true,
+    elevated: true,
+    pid: 12345,
+    classAddr: null,
+    scannedMs: 18,
+    rounds: {
+      "1": [{ key: "enemy_1010_demon_2", count: 4, action: 1, type: 1 }],
+      "2": [{ key: "enemy_1010_demon_2", count: 5, action: 1, type: 2 }],
+      "3": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 3 }],
+      "4": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 4 }],
+      "5": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 1 }],
+      "6": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 2 }],
+      "7": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 3 }],
+      "8": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 1 }],
+      "9": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 4 }],
+      "10": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 1 }],
+      "11": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 2 }],
+      "12": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 3 }],
+      "13": [{ key: "enemy_1010_demon_2", count: 6, action: 1, type: 4 }],
+      "14": [{ key: "enemy_9013_acstmk", count: 1, action: 1, type: 1 }],
+      "15": [{ key: "enemy_9013_acstmk", count: 1, action: 1, type: 1 }],
+    },
+    status: {
+      state: 3,
+      round: 4,
+      forceEnd: Math.floor(Date.now() / 1000) + 45,
+      players: [{ uid: 1, hp: 25, shopLv: 3, finish: false, connect: true, state: 1 }],
+      escaped: 0,
+      selfTotal: 0,
+      selfKilled: 0,
+      selfEscaped: 0,
+      addr: "0x0",
+      chain: true,
+    },
+    scene: {
+      modeId: "mode_multi_abyss",
+      bossId: "boss_1",
+      hiddenBossId: "boss_8",
+      stageSeed: 20261224,
+      selfIndex: 1,
+      bannedBonds: [...DEMO_BANNED_BONDS],
+      addr: "0x0",
+    },
+    bounty: null,
+    battlefield: "03",
+    records: null,
+    session: {
+      startedAt: Math.floor(Date.now() / 1000) - 180,
+      endedAt: 0,
+      phase: "备战",
+      saved: null,
+      seed: 20261224,
+    },
+    season: {
+      state: "ok",
+      expectedAct: "act3autochess",
+      dataVersion: "preview",
+      observedActs: ["act3autochess"],
+      detail: "浏览器预览模式",
+    },
+    lobbyPlayers: null,
+    enemyStats: [],
+    enemyStatsRound: null,
+    enemyStatsAt: 0,
+    endedSeq: 0,
+    error: null,
+    note: "浏览器预览模式",
+  };
+}
+
+const PREVIEW_HUD_STATE: HudState = {
+  visible: true,
+  infoVisible: true,
+  liveWanted: true,
+  gameRunning: true,
+  gameForeground: true,
+  selfForeground: true,
+  selfFromGame: true,
+  hotkeyToggle: true,
+  trayOk: true,
+};
+
+const PREVIEW_SELF_CHECK: SelfCheck = {
+  appVersion: "0.2.4-preview",
+  build: { commit: "preview", time: "local" },
+  gameBuild: {
+    state: "ok",
+    expectedVersion: "preview",
+    expectedMetadataBytes: 0,
+    expectedAssemblyBytes: 0,
+    actualMetadataBytes: 0,
+    actualAssemblyBytes: 0,
+    detail: "浏览器预览模式",
+  },
+  season: {
+    state: "ok",
+    expectedAct: "act3autochess",
+    dataVersion: "preview",
+    observedActs: ["act3autochess"],
+    detail: "浏览器预览模式",
+  },
+  webview2: "Browser",
+  net: { frames: 12, syncs: 1 },
+  netRunning: true,
+  netInboundBlocked: false,
+  visible: true,
+  hotkeyToggle: true,
+  foregroundFullscreen: false,
+  infoVisible: true,
+  liveWanted: true,
+  gameRunning: true,
+  gameForeground: true,
+  selfForeground: true,
+  selfFromGame: true,
+  trayOk: true,
+};
+
+const PREVIEW_OBS: ObsStatus = {
+  enabled: false,
+  port: 17310,
+  running: false,
+  error: null,
+  url: "http://127.0.0.1:17310/",
+};
+
+const PREVIEW_OVERLAY: RouteOverlayState = { visible: false, payload: null, rect: null };
+
+export async function previewInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const cfg = loadPreviewConfig();
+  switch (cmd) {
+    case "get_config":
+      return JSON.parse(JSON.stringify(cfg)) as T;
+    case "save_config": {
+      const next = (args?.config ?? cfg) as Config;
+      savePreviewConfig({ ...cfg, ...next });
+      return undefined as T;
+    }
+    case "hud_run_snapshot":
+      return (cfg.hudRun ?? null) as T;
+    case "save_hud_run": {
+      const run = (args?.run ?? null) as HudRun | null;
+      cfg.hudRun = run;
+      savePreviewConfig(cfg);
+      if (run) broadcast("hud-run", run);
+      return undefined as T;
+    }
+    case "save_lineups": {
+      const lineups = normalizeLineupPresets(args?.lineups);
+      cfg.lineups = lineups;
+      savePreviewConfig(cfg);
+      broadcast("lineups-updated", lineups);
+      return undefined as T;
+    }
+    case "save_live_layout": {
+      const layout = (args?.layout ?? {}) as { width?: number | null; cards?: Config["liveCards"] };
+      if ("width" in layout) cfg.liveWidth = layout.width ?? null;
+      if ("cards" in layout) cfg.liveCards = layout.cards ?? null;
+      savePreviewConfig(cfg);
+      broadcast("live-layout", { width: cfg.liveWidth ?? null, cards: cfg.liveCards ?? null });
+      return undefined as T;
+    }
+    case "save_live_appearance": {
+      cfg.liveAppearance = (args?.appearance as Config["liveAppearance"]) ?? null;
+      savePreviewConfig(cfg);
+      broadcast("live-appearance", cfg.liveAppearance);
+      return undefined as T;
+    }
+    case "save_chess_bonus": {
+      cfg.chessBonus = (args?.bonus as Record<string, number>) ?? {};
+      savePreviewConfig(cfg);
+      broadcast("chess-bonus", cfg.chessBonus);
+      return undefined as T;
+    }
+    case "hud_set_hotkeys": {
+      cfg.hotkeys = (args?.hotkeys as Config["hotkeys"]) ?? null;
+      savePreviewConfig(cfg);
+      broadcast("hotkeys", cfg.hotkeys);
+      return undefined as T;
+    }
+    case "hotkey_state":
+      return { toggle: true, shot: true } as T;
+    case "hud_state":
+    case "hud_set_live":
+    case "hud_hide_info":
+      return PREVIEW_HUD_STATE as T;
+    case "rounds_state":
+    case "rounds_start":
+    case "rounds_stop":
+      return demoLiveRounds() as T;
+    case "net_state":
+    case "net_start":
+    case "net_stop":
+      return demoNetState() as T;
+    case "self_check":
+      return PREVIEW_SELF_CHECK as T;
+    case "obs_status":
+    case "obs_set":
+      return PREVIEW_OBS as T;
+    case "history_list":
+      return { dir: "", count: 0, items: [] } as T;
+    case "route_overlay_state":
+    case "show_route_overlay":
+    case "hide_route_overlay":
+      return PREVIEW_OVERLAY as T;
+    case "camera_position_type":
+    case "camera_pose":
+    case "camera_age":
+    case "camera_projection_state":
+      return null as T;
+    default:
+      return undefined as T;
+  }
+}
+
+export function previewListen<T>(
+  event: string,
+  handler: (e: { payload: T }) => void,
+): Promise<() => void> {
+  ensureChannel();
+  const wrapped: Listener = (payload) => handler({ payload: payload as T });
+  let set = listeners.get(event);
+  if (!set) {
+    set = new Set();
+    listeners.set(event, set);
+  }
+  set.add(wrapped);
+  return Promise.resolve(() => {
+    listeners.get(event)?.delete(wrapped);
+  });
 }

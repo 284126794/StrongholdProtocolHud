@@ -57,10 +57,22 @@ jobs:
         run: |
           $d = Get-Content scripts/release-data.json -Raw | ConvertFrom-Json
           if (-not $d.tag -or -not $d.asset -or -not $d.sha256) { throw "scripts/release-data.json 缺字段" }
-          $url = "https://github.com/${{ github.repository }}/releases/download/$($d.tag)/$($d.asset)"
-          Write-Host "下载 $url"
-          curl.exe -fL --retry 3 -o hud-data.zip $url
-          if ($LASTEXITCODE -ne 0) { throw "下载失败：$url（先在 $($d.tag) 发布里上传 $($d.asset)）" }
+          $repos = @("${{ github.repository }}")
+          if ("${{ github.repository }}" -ne "1e0nhardt/StrongholdProtocolHud") {
+            $repos += "1e0nhardt/StrongholdProtocolHud"
+          }
+          $downloaded = $false
+          foreach ($repo in $repos) {
+            $url = "https://github.com/$repo/releases/download/$($d.tag)/$($d.asset)"
+            Write-Host "下载 $url"
+            curl.exe -fL --retry 3 -o hud-data.zip $url
+            if ($LASTEXITCODE -eq 0) {
+              $downloaded = $true
+              break
+            }
+            Write-Host "未在 $repo 找到 $($d.tag)/$($d.asset)，尝试下一来源"
+          }
+          if (-not $downloaded) { throw "下载失败（先在 $($d.tag) 发布里上传 $($d.asset)）" }
           $got = (Get-FileHash hud-data.zip -Algorithm SHA256).Hash.ToLower()
           if ($got -ne $d.sha256.ToLower()) { throw "数据包 sha256 不符：$got（release-data.json 记的是 $($d.sha256)）" }
           pnpm data -From hud-data.zip

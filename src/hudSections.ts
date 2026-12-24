@@ -17,11 +17,13 @@
 export type HudComponentId =
   | "status"
   | "bonds"
+  | "lineup"
   | "output"
   | "enemies"
   | "chess"
   | "bounty"
   | "records"
+  | "lineups"
   | "debug";
 
 /** 记录板家族的两个窗口（`hud-overlay` 不在这套里：它只画线，挂 `StageOverlay.vue`） */
@@ -58,6 +60,12 @@ export const HUD_SECTIONS: readonly HudSectionSpec[] = [
     group: "live",
   },
   {
+    id: "lineup",
+    title: "阵容推荐",
+    hint: "按本局禁用筛选预设阵容并展示干员需求与运营思路",
+    group: "live",
+  },
+  {
     id: "bounty",
     title: "悬赏",
     hint: "本回合悬赏额外怪 + 6 张候选卡",
@@ -85,6 +93,12 @@ export const HUD_SECTIONS: readonly HudSectionSpec[] = [
     id: "records",
     title: "对局记录",
     hint: "每位玩家一块卡片：策略 / 布阵 / 盟约 / 漏怪",
+    group: "info",
+  },
+  {
+    id: "lineups",
+    title: "阵容编辑",
+    hint: "自定义预设阵容、禁用条件、优先级梯度与运营思路",
     group: "info",
   },
   {
@@ -128,7 +142,7 @@ export function titleOf(id: HudComponentId): string {
  *
  * 顺序 = 实况窗里的渲染顺序。
  */
-export type LiveCardId = "boss" | "bonds" | "rounds" | "mobs" | "output" | "bounty";
+export type LiveCardId = "boss" | "bonds" | "lineup" | "rounds" | "mobs" | "output" | "bounty";
 
 export interface LiveCardSpec {
   id: LiveCardId;
@@ -139,6 +153,7 @@ export interface LiveCardSpec {
 export const LIVE_CARDS: readonly LiveCardSpec[] = [
   { id: "boss", title: "本局首领" },
   { id: "bonds", title: "盟约" },
+  { id: "lineup", title: "阵容推荐" },
   { id: "rounds", title: "出现回合" },
   { id: "mobs", title: "本回合出怪" },
   { id: "output", title: "输出" },

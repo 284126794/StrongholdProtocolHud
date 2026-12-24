@@ -167,8 +167,20 @@ import { titleById, titleByPic, titleTypeLabel } from "../titleCatalog";
 // 以前它是 main.ts 里单独 `createApp` 的一颗 fixed 胶囊，压在最左下角、会盖住最后一行。
 import HudSelfCheck from "./HudSelfCheck.vue";
 import HistoryList from "./HistoryList.vue";
+import LineupTab from "./LineupTab.vue";
+import BandIcon from "./BandIcon.vue";
 import BossGlyph from "./BossGlyph.vue";
 import TrophyBadge from "./TrophyBadge.vue";
+import {
+  bannedCharIdsFromNet,
+  createEmptyLineupPreset,
+  formatTriggeredCeiling,
+  isLineupBanReady,
+  normalizeLineupPresets,
+  recommendLineups,
+  type LineupBanContext,
+  type LineupPreset,
+} from "../lineupModel";
 import {
   durationOf,
   matchSourceOf,
@@ -1068,13 +1080,14 @@ function showsHere(id: HudComponentId): boolean {
 // 口径：「信息类 app」不是把方舟面板换一套配色，而是把**结构和交互**换掉 ——
 // 一个窗口里用 Tab 分页、每页一个工具栏、筛选在顶部、详情不再用遮罩盖住列表。
 // 搜索框 2026-12-06 拿掉了（用户：标题栏的搜索框去了，更多那个按钮展开）——每页只靠筛选条。
-type InfoTab = "enemies" | "chess" | "records" | "dump";
+type InfoTab = "enemies" | "chess" | "records" | "lineups" | "dump";
 
 /** Tab 台账：`devOnly` 的只在开发构建里出现（转储是排查用的，release 不留） */
 const INFO_TABS: readonly { id: InfoTab; label: string; devOnly?: boolean }[] = [
   { id: "enemies", label: "敌人图鉴" },
   { id: "chess", label: "棋子图鉴" },
   { id: "records", label: "对局记录" },
+  { id: "lineups", label: "阵容编辑" },
   { id: "dump", label: "转储", devOnly: true },
 ];
 const infoTabs = computed(() => INFO_TABS.filter((t) => !t.devOnly || DEV_BUILD));
@@ -1685,6 +1698,10 @@ onMounted(async () => {
     // 信息窗是写入方（已经先改了本地那一份）：回声不能倒灌，覆盖它更晚的本地修改。
     await listen<LiveAppearance | null>("live-appearance", (e) => {
       if (IS_LIVE && !IS_OBS) config.liveAppearance = e.payload ?? null;
+    }),
+    // 预设阵容（ADR-0244）：信息窗「阵容编辑」保存后广播给实况窗实时重算推荐
+    await listen<LineupPreset[] | null>("lineups-updated", (e) => {
+      if (IS_LIVE && !IS_OBS) config.lineups = normalizeLineupPresets(e.payload);
     }),
     // 全局热键（ADR-0144）：两条热键改完由 Rust 重登记；这里是「登记上了没有」与配置副本
     await listen<{ toggle: boolean; shot: boolean }>("hotkey-state", (e) => {
@@ -5315,6 +5332,265 @@ function bossLabel(bossId: string | null): string {
 /** 本局首领是不是隐藏（隐秘核心）那一套 */
 const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bossId));
 
+// ---- 阵容预设与按本局禁用自动推荐（ADR-0244）----
+const savedLineups = computed<LineupPreset[]>(() => normalizeLineupPresets(config.lineups));
+
+/**
+ * 专门用于**当前实时对局**的棋子解析器：始终取实时 `netScene.players`，
+ * 不受历史详情（`recView === 'detail'`）切换 `histFile` 的影响。
+ */
+const liveMatchChessResolver = computed<ChessResolver>(() =>
+  createChessResolver({
+    charChesses: chessFile.value?.charChesses ?? [],
+    trapChesses: chessFile.value?.trapChesses ?? [],
+    operators: rosterFile.value?.operators ?? [],
+    players: netScene.value?.players ?? [],
+  }),
+);
+
+const liveSelfIndex = computed<number>(
+  () => netScene.value?.selfIndex || live.value?.scene?.selfIndex || 0,
+);
+
+const liveBannedCharIds = computed<Set<string> | null>(() =>
+  bannedCharIdsFromNet(
+    netScene.value?.players,
+    liveSelfIndex.value,
+    liveMatchChessResolver.value,
+  ),
+);
+
+const lineupBanCtx = computed<LineupBanContext>(() => ({
+  bannedBonds: liveBans.value,
+  bannedCharIds: liveBannedCharIds.value,
+}));
+
+const lineupBanReady = computed(() => isLineupBanReady(lineupBanCtx.value));
+const lineupEvaluation = computed(() =>
+  recommendLineups(savedLineups.value, lineupBanCtx.value),
+);
+const evaluatedLineups = computed(() => lineupEvaluation.value.all);
+const availableLineups = computed(() => lineupEvaluation.value.available);
+
+// ── 信息窗「阵容编辑」状态与持久化 ──
+const lineupDraft = ref<LineupPreset | null>(null);
+const lineupEditingIsNew = ref(false);
+const lineupTabRef = ref<InstanceType<typeof LineupTab> | null>(null);
+
+let lineupsPending: LineupPreset[] | null = null;
+let lineupsSaving = false;
+function persistLineups(next: LineupPreset[]): void {
+  const normalized = normalizeLineupPresets(next);
+  config.lineups = normalized;
+  lineupsPending = normalized;
+  if (lineupsSaving) return;
+  lineupsSaving = true;
+  void (async () => {
+    try {
+      while (lineupsPending) {
+        const sending = lineupsPending;
+        lineupsPending = null;
+        try {
+          await api.saveLineups(sending);
+        } catch (e) {
+          api.logMark(`[lineups] 存盘失败：${errText(e)}`);
+        }
+      }
+    } finally {
+      lineupsSaving = false;
+    }
+  })();
+}
+
+function makeLineupId(): string {
+  return `lu_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function startNewLineup(): void {
+  lineupEditingIsNew.value = true;
+  lineupDraft.value = createEmptyLineupPreset(makeLineupId());
+}
+
+function startEditLineup(preset: LineupPreset): void {
+  lineupEditingIsNew.value = false;
+  lineupDraft.value = JSON.parse(JSON.stringify(preset)) as LineupPreset;
+}
+
+function cancelEditLineup(): void {
+  lineupDraft.value = null;
+}
+
+function commitToolbarLineupSave(): void {
+  lineupTabRef.value?.submitSave();
+}
+
+function handleSaveLineup(saved: LineupPreset): void {
+  const list = [...savedLineups.value];
+  const idx = list.findIndex((p) => p.id === saved.id);
+  if (idx >= 0) list[idx] = saved;
+  else list.push(saved);
+  persistLineups(list);
+  lineupDraft.value = null;
+}
+
+function handleDuplicateLineup(preset: LineupPreset): void {
+  const copy: LineupPreset = {
+    ...(JSON.parse(JSON.stringify(preset)) as LineupPreset),
+    id: makeLineupId(),
+    name: `${preset.name} 副本`.slice(0, 48),
+  };
+  const list = [...savedLineups.value];
+  const idx = list.findIndex((p) => p.id === preset.id);
+  if (idx >= 0) list.splice(idx + 1, 0, copy);
+  else list.push(copy);
+  persistLineups(list);
+}
+
+function handleMoveLineup(index: number, delta: -1 | 1): void {
+  const list = [...savedLineups.value];
+  const target = index + delta;
+  if (index < 0 || index >= list.length || target < 0 || target >= list.length) return;
+  const [moved] = list.splice(index, 1);
+  list.splice(target, 0, moved);
+  persistLineups(list);
+}
+
+function handleRemoveLineup(id: string): void {
+  persistLineups(savedLineups.value.filter((p) => p.id !== id));
+}
+
+// ── 实况窗「阵容推荐」下拉与详情派生 ──
+const selectedLineupId = ref("");
+const lineupMenuOpen = ref(false);
+
+watch(
+  availableLineups,
+  (list) => {
+    if (!list.length) {
+      selectedLineupId.value = "";
+      lineupMenuOpen.value = false;
+      return;
+    }
+    if (!list.some((item) => item.preset.id === selectedLineupId.value)) {
+      selectedLineupId.value = list[0].preset.id;
+    }
+  },
+  { immediate: true },
+);
+
+watch(lineupBanReady, (ready) => {
+  if (!ready) lineupMenuOpen.value = false;
+});
+
+const activeLineup = computed(
+  () =>
+    availableLineups.value.find((item) => item.preset.id === selectedLineupId.value) ??
+    availableLineups.value[0] ??
+    null,
+);
+
+function pickRecommendedLineup(id: string): void {
+  selectedLineupId.value = id;
+  lineupMenuOpen.value = false;
+}
+
+const lineupHeadStat = computed(() => {
+  const total = savedLineups.value.length;
+  if (!total) return "无预设";
+  if (!lineupBanReady.value) return "待识别";
+  return `可用 ${availableLineups.value.length}/${total}`;
+});
+
+const lineupCharInfoMap = computed(() => {
+  const m = new Map<string, { name: string; tier: number; bonds: string[] }>();
+  for (const op of rosterFile.value?.operators ?? []) {
+    if (op.id && op.name) m.set(op.id, { name: op.name, tier: 0, bonds: [] });
+  }
+  for (const row of groupChess(chessFile.value?.charChesses ?? [])) {
+    m.set(row.charId, {
+      name: row.charName,
+      tier: row.tiers[0] ?? 0,
+      bonds: row.pieces[0]?.bondNames ?? [],
+    });
+  }
+  return m;
+});
+
+function lineupCharNameOf(charId: string): string {
+  return lineupCharInfoMap.value.get(charId)?.name ?? charId;
+}
+
+function lineupBondNameOf(bondId: string): string {
+  return bondById.value.get(bondId)?.name ?? bondId;
+}
+
+function lineupCharTipOf(charId: string, required?: boolean, elite?: boolean): string {
+  const info = lineupCharInfoMap.value.get(charId);
+  const parts = [info?.name ?? charId];
+  if (info?.tier) parts.push(`${ROMAN_TIER[info.tier] ?? info.tier} 阶`);
+  if (elite) parts.push("目标精锐");
+  if (required) parts.push("必要干员");
+  if (liveBannedCharIds.value?.has(charId)) parts.push("本局禁用");
+  const head = parts.join(" · ");
+  return info?.bonds.length ? `${head}\n${info.bonds.join("、")}` : head;
+}
+
+function isLiveCharBanned(charId: string): boolean {
+  return Boolean(lineupBanReady.value && liveBannedCharIds.value?.has(charId));
+}
+
+const bandByIdMap = computed(
+  () => new Map((bandsFile.value?.bands ?? []).map((b) => [b.bandId, b])),
+);
+
+function cleanBandEffect(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/\\n/g, "\n")
+    .replace(/<\/>|<\$[^>]*>|<@[^>]*>/g, "")
+    .trim();
+}
+
+const activeLineupBands = computed(() => {
+  const cur = activeLineup.value;
+  if (!cur) return [];
+  return cur.preset.bandIds.map((id) => {
+    const b = bandByIdMap.value.get(id);
+    const desc = cleanBandEffect(b?.effectDesc || b?.bandDesc);
+    const name = b?.bandName ?? id;
+    return {
+      id,
+      name,
+      iconId: b?.bandIconId ?? null,
+      tip: b ? `${name} · 生命 ${b.totalHp}${desc ? `\n${desc}` : ""}` : name,
+    };
+  });
+});
+
+const activeLineupBonds = computed(() => {
+  const cur = activeLineup.value;
+  if (!cur) return [];
+  return cur.preset.requiredBonds.map((id) => {
+    const b = bondById.value.get(id);
+    return {
+      id,
+      name: b?.name ?? id,
+      iconId: b?.iconId ?? "",
+    };
+  });
+});
+
+const activeLineupCeilings = computed(() => {
+  const cur = activeLineup.value;
+  if (!cur || !cur.triggeredCeilings.length) return [];
+  return cur.triggeredCeilings.map((tc) =>
+    formatTriggeredCeiling(tc, {
+      bondName: lineupBondNameOf,
+      charName: lineupCharNameOf,
+    }),
+  );
+});
+
 /**
  * OBS 直播页控制通道（ADR-0228）：只暴露六张实况卡片的折叠状态，给独立的直播中控台用。
  * 只改本页的 `liveShut` 视图状态，不写配置、不落盘；`shut()` 的默认值仍按原口径。
@@ -5460,6 +5736,24 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         </button>
         <span class="ia-h1">历史记录</span>
         <span class="grow" />
+      </template>
+
+      <template v-else-if="infoTab === 'lineups'">
+        <template v-if="lineupDraft">
+          <button class="ia-back" @click="cancelEditLineup">‹ 返回列表</button>
+          <span class="ia-h1">{{ lineupEditingIsNew ? "新建阵容" : "编辑阵容" }}</span>
+          <span class="grow" />
+          <button class="ia-tbtn" @click="cancelEditLineup">取消</button>
+          <button class="ia-tbtn on" @click="commitToolbarLineupSave">保存</button>
+        </template>
+        <template v-else>
+          <span class="ia-h1">{{ savedLineups.length }} 套阵容</span>
+          <span v-if="lineupBanReady && savedLineups.length" class="ia-sub">
+            本局可用 {{ availableLineups.length }} 套
+          </span>
+          <span class="grow" />
+          <button class="ia-tbtn on" @click="startNewLineup">新建阵容</button>
+        </template>
       </template>
 
       <template v-else>
@@ -5637,6 +5931,234 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
               </span>
             </div>
           </template>
+        </div>
+      </section>
+
+      <!-- ②b 阵容推荐（ADR-0244）：按本局禁用盟约与个人禁用干员排除不可用体系，
+           触发上限缺失的体系自动降档，按实时梯度降序排列；下拉切换后显示干员需求、推荐策略与运营思路。
+           仅在桌面实况窗渲染（OBS 直播源不带下拉交互，也不下发 bannedUnits）。 -->
+      <section
+        v-if="showsHere('lineup') && !IS_OBS && liveCardOn('lineup')"
+        class="hud-lineup ia-section"
+      >
+        <div class="st-block">
+          <div
+            class="st-bh"
+            :class="{ shut: shut('lineup') }"
+            @click="toggleLiveBlock('lineup')"
+          >
+            <b>阵容推荐</b>
+            <span class="st-bh-end">
+              <i>{{ lineupHeadStat }}</i>
+              <button
+                class="st-fold"
+                :title="shut('lineup') ? '展开' : '折叠'"
+                @click.stop="toggleLiveBlock('lineup')"
+              >
+                <span class="st-chev" />
+              </button>
+            </span>
+          </div>
+
+          <div v-show="!shut('lineup')" class="lu-body">
+            <p v-if="!savedLineups.length" class="hud-empty">还没有预设阵容</p>
+            <p v-else-if="!lineupBanReady" class="hud-empty">本局禁用还没读到</p>
+            <p v-else-if="!availableLineups.length" class="hud-empty">本局没有可用预设阵容</p>
+
+            <template v-else-if="activeLineup">
+              <!-- DOM 内自绘下拉（实况窗 focusable:false，不走原生 <select> 弹窗，且随文档流自动撑高窗口） -->
+              <button
+                type="button"
+                class="lu-pick"
+                :class="{ open: lineupMenuOpen }"
+                aria-haspopup="listbox"
+                :aria-expanded="lineupMenuOpen"
+                @click="lineupMenuOpen = !lineupMenuOpen"
+              >
+                <span
+                  class="lu-tier"
+                  :class="[
+                    `is-t${Math.min(activeLineup.effectiveRank, 4)}`,
+                    { dropped: activeLineup.totalDrop > 0 },
+                  ]"
+                >
+                  {{ activeLineup.effectiveTier }}
+                </span>
+                <b class="lu-pick-name">{{ activeLineup.preset.name }}</b>
+                <span v-if="activeLineup.totalDrop > 0" class="lu-orig">
+                  原{{ activeLineup.preset.tier }}
+                </span>
+                <span class="lu-pick-chev" />
+              </button>
+
+              <div v-if="lineupMenuOpen" class="lu-menu" role="listbox">
+                <button
+                  v-for="item in availableLineups"
+                  :key="item.preset.id"
+                  type="button"
+                  role="option"
+                  class="lu-opt"
+                  :class="{ on: item.preset.id === activeLineup.preset.id }"
+                  :aria-selected="item.preset.id === activeLineup.preset.id"
+                  @click="pickRecommendedLineup(item.preset.id)"
+                >
+                  <span
+                    class="lu-tier"
+                    :class="[
+                      `is-t${Math.min(item.effectiveRank, 4)}`,
+                      { dropped: item.totalDrop > 0 },
+                    ]"
+                  >
+                    {{ item.effectiveTier }}
+                  </span>
+                  <span class="lu-opt-name">{{ item.preset.name }}</span>
+                  <span v-if="item.totalDrop > 0" class="lu-orig">原{{ item.preset.tier }}</span>
+                </button>
+              </div>
+
+              <!-- 上限降档变阵状态 -->
+              <div v-if="activeLineupCeilings.length" class="lu-ceilings">
+                <p v-for="(line, ci) in activeLineupCeilings" :key="ci" class="lu-ceil-line">
+                  {{ line }}
+                </p>
+              </div>
+
+              <!-- 推荐策略（非空时才渲染） -->
+              <div v-if="activeLineupBands.length" class="lu-sec">
+                <span class="lu-sub">策略</span>
+                <div class="lu-bands">
+                  <span
+                    v-for="bd in activeLineupBands"
+                    :key="bd.id"
+                    class="lu-band"
+                    :title="bd.tip"
+                  >
+                    <BandIcon :icon-id="bd.iconId" :name="bd.name" :size="16" />
+                    <span class="lu-band-name">{{ bd.name }}</span>
+                  </span>
+                </div>
+              </div>
+
+              <!-- 必需盟约与盟约任选组 -->
+              <div
+                v-if="activeLineupBonds.length || activeLineup.preset.bondGroups.length"
+                class="lu-sec"
+              >
+                <span class="lu-sub">盟约</span>
+                <div class="lu-bonds">
+                  <span
+                    v-for="b in activeLineupBonds"
+                    :key="b.id"
+                    class="lu-bond"
+                    :title="bondTipOf(b.id, b.name)"
+                  >
+                    <HudIcon
+                      v-if="hasHudIcon('bond', b.iconId)"
+                      kind="bond"
+                      :name="b.iconId"
+                      :size="12"
+                      :transform="bondGlyphTransform(b.id)"
+                    />
+                    <span>{{ b.name }}</span>
+                  </span>
+                  <span
+                    v-for="(bg, gi) in activeLineup.preset.bondGroups"
+                    :key="`lbg-${gi}`"
+                    class="lu-mgroup"
+                  >
+                    <em class="lu-mg-h">任{{ bg.need }}</em>
+                    <span
+                      v-for="bid in bg.bondIds"
+                      :key="bid"
+                      class="lu-bond"
+                      :class="{ banned: liveBans.includes(bid) }"
+                      :title="bondTipOf(bid, lineupBondNameOf(bid), liveBans.includes(bid) ? 'banned' : undefined)"
+                    >
+                      <span>{{ lineupBondNameOf(bid) }}</span>
+                    </span>
+                  </span>
+                </div>
+              </div>
+
+              <!-- 阵容干员需求 -->
+              <div
+                v-if="
+                  activeLineup.preset.members.length ||
+                  activeLineup.preset.memberGroups.length
+                "
+                class="lu-sec"
+              >
+                <span class="lu-sub">干员</span>
+                <div class="lu-ops">
+                  <span
+                    v-for="m in activeLineup.preset.members"
+                    :key="m.charId"
+                    class="lu-op"
+                    :class="{
+                      elite: m.elite,
+                      req: m.required,
+                      banned: isLiveCharBanned(m.charId),
+                    }"
+                    :title="lineupCharTipOf(m.charId, m.required, m.elite)"
+                  >
+                    <span class="lu-op-face">
+                      <img
+                        v-if="!badAvatars.has(m.charId)"
+                        :src="`/avatar/${m.charId}.png`"
+                        alt=""
+                        loading="lazy"
+                        @error="markAvatarMissing(m.charId)"
+                      />
+                      <span v-else class="lu-op-init">{{
+                        unitInitial(lineupCharNameOf(m.charId))
+                      }}</span>
+                    </span>
+                    <span class="lu-op-name">{{ lineupCharNameOf(m.charId) }}</span>
+                    <i v-if="m.required" class="lu-tag req">必</i>
+                    <i v-if="isLiveCharBanned(m.charId)" class="lu-tag ban">禁</i>
+                  </span>
+
+                  <span
+                    v-for="(mg, gi) in activeLineup.preset.memberGroups"
+                    :key="`lmg-${gi}`"
+                    class="lu-mgroup"
+                  >
+                    <em class="lu-mg-h">任{{ mg.need }}</em>
+                    <span
+                      v-for="m in mg.members"
+                      :key="m.charId"
+                      class="lu-op"
+                      :class="{
+                        elite: m.elite,
+                        banned: isLiveCharBanned(m.charId),
+                      }"
+                      :title="lineupCharTipOf(m.charId, false, m.elite)"
+                    >
+                      <span class="lu-op-face">
+                        <img
+                          v-if="!badAvatars.has(m.charId)"
+                          :src="`/avatar/${m.charId}.png`"
+                          alt=""
+                          loading="lazy"
+                          @error="markAvatarMissing(m.charId)"
+                        />
+                        <span v-else class="lu-op-init">{{
+                          unitInitial(lineupCharNameOf(m.charId))
+                        }}</span>
+                      </span>
+                      <span class="lu-op-name">{{ lineupCharNameOf(m.charId) }}</span>
+                      <i v-if="isLiveCharBanned(m.charId)" class="lu-tag ban">禁</i>
+                    </span>
+                  </span>
+                </div>
+              </div>
+
+              <!-- 运营思路文本 -->
+              <div v-if="activeLineup.preset.notes.trim()" class="lu-notes-wrap">
+                <p class="lu-notes">{{ activeLineup.preset.notes }}</p>
+              </div>
+            </template>
+          </div>
         </div>
       </section>
 
@@ -7074,6 +7596,30 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         </template>
 
       </section>
+
+      <!-- ④b 阵容编辑（ADR-0244）：信息窗右侧常驻标签页，从数据集组建并保存预设阵容 -->
+      <section v-if="showsHere('lineups') && infoTab === 'lineups'" class="hud-lineups ia-section">
+        <LineupTab
+          ref="lineupTabRef"
+          :lineups="savedLineups"
+          :evaluated="evaluatedLineups"
+          :ban-ready="lineupBanReady"
+          :banned-bonds="liveBans"
+          :banned-char-ids="liveBannedCharIds"
+          :bonds="bonds"
+          :chesses="chessFile"
+          :bands="bandsFile?.bands ?? []"
+          :draft="lineupDraft"
+          @create="startNewLineup"
+          @edit="startEditLineup"
+          @duplicate="handleDuplicateLineup"
+          @move="handleMoveLineup"
+          @remove="handleRemoveLineup"
+          @save="handleSaveLineup"
+          @cancel="cancelEditLineup"
+        />
+      </section>
+
       <!-- ⑤ 内存转储（临时 · ADR-0049）：把这一拍从内存读到的东西**原样**摊成结构化文本。
            不是给玩家看的功能块，只挂在信息窗里（ADR-0091 §5 收回了 ADR-0049 的「出厂不显示」）。
            内容全是纯文本：贴问题时整段复制过去就够定位了。 -->
@@ -12118,7 +12664,11 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 .hud.live[data-lv-style="outline"] .hud-bounty,
 .hud.live[data-lv-style="outline"] .st-card,
 .hud.live[data-lv-style="outline"] .st-boss,
-.hud.live[data-lv-style="outline"] .bounty-card {
+.hud.live[data-lv-style="outline"] .bounty-card,
+.hud.live[data-lv-style="outline"] .lu-pick,
+.hud.live[data-lv-style="outline"] .lu-menu,
+.hud.live[data-lv-style="outline"] .lu-op,
+.hud.live[data-lv-style="outline"] .lu-notes-wrap {
   background: transparent;
 }
 .hud.live[data-lv-style="outline"] .st-block,
@@ -12131,8 +12681,314 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 .hud.live[data-lv-style="bare"] .hud-bounty,
 .hud.live[data-lv-style="bare"] .st-card,
 .hud.live[data-lv-style="bare"] .st-boss,
-.hud.live[data-lv-style="bare"] .bounty-card {
+.hud.live[data-lv-style="bare"] .bounty-card,
+.hud.live[data-lv-style="bare"] .lu-pick,
+.hud.live[data-lv-style="bare"] .lu-menu,
+.hud.live[data-lv-style="bare"] .lu-op,
+.hud.live[data-lv-style="bare"] .lu-notes-wrap {
   background: transparent;
   border-color: transparent;
+}
+
+/* ── 实况窗「阵容推荐」卡片（ADR-0244）── */
+.lu-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lu-pick {
+  width: 100%;
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ak-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lu-pick:hover,
+.lu-pick.open {
+  border-color: rgba(216, 176, 113, 0.58);
+  background: rgba(242, 182, 46, 0.08);
+}
+.lu-tier {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ak-text);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.lu-tier.is-t0 {
+  border-color: rgba(242, 182, 46, 0.65);
+  background: rgba(242, 182, 46, 0.18);
+  color: #f6cd68;
+}
+.lu-tier.is-t1 {
+  border-color: rgba(114, 176, 229, 0.55);
+  background: rgba(114, 176, 229, 0.16);
+  color: #a4d4fc;
+}
+.lu-tier.is-t2 {
+  border-color: rgba(124, 198, 150, 0.48);
+  background: rgba(124, 198, 150, 0.14);
+  color: #a8e2bc;
+}
+.lu-pick-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.lu-orig {
+  flex: none;
+  font-size: 8.5px;
+  color: #e4bd73;
+}
+.lu-pick-chev {
+  flex: none;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 5px solid var(--ak-dim-2);
+  transition: transform 0.12s;
+}
+.lu-pick.open .lu-pick-chev {
+  transform: rotate(180deg);
+}
+.lu-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 164px;
+  overflow-y: auto;
+  padding: 3px;
+  border: 1px solid rgba(216, 176, 113, 0.35);
+  border-radius: 4px;
+  background: rgba(12, 14, 17, 0.92);
+}
+.lu-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 5px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ak-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lu-opt:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.lu-opt.on {
+  background: rgba(242, 182, 46, 0.14);
+}
+.lu-opt-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+}
+.lu-ceilings {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px 6px;
+  border-left: 2px solid rgba(242, 182, 46, 0.72);
+  border-radius: 2px;
+  background: rgba(242, 182, 46, 0.08);
+}
+.lu-ceil-line {
+  margin: 0;
+  font-size: 9px;
+  line-height: 1.4;
+  color: #ebd08f;
+}
+.lu-sec {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+.lu-sub {
+  flex: none;
+  width: 24px;
+  padding-top: 2px;
+  font-size: 8.5px;
+  color: var(--ak-dim-2);
+}
+.lu-bands,
+.lu-bonds,
+.lu-ops {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+.lu-band,
+.lu-bond {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px 1px 3px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 9px;
+  color: var(--ak-text);
+}
+.lu-bond.banned {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.lu-op {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px 1px 2px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 9.5px;
+  color: var(--ak-text);
+}
+.lu-op.elite {
+  border-color: rgba(242, 182, 46, 0.65);
+}
+.lu-op.banned {
+  opacity: 0.45;
+}
+.lu-op-face {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 2px;
+  overflow: hidden;
+  background: #0b0c0e;
+  display: grid;
+  place-items: center;
+}
+.lu-op-face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.lu-op-init {
+  font-size: 8.5px;
+  color: var(--ak-dim-2);
+}
+.lu-op-name {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lu-tag {
+  font-style: normal;
+  font-size: 8px;
+  line-height: 1.25;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+.lu-tag.req {
+  background: rgba(242, 182, 46, 0.2);
+  color: #f3cc70;
+}
+.lu-tag.ban {
+  background: rgba(214, 106, 94, 0.24);
+  color: #e89b92;
+}
+.lu-mgroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px;
+  border: 1px dashed rgba(216, 176, 113, 0.36);
+  border-radius: 3px;
+}
+.lu-mg-h {
+  font-style: normal;
+  font-size: 8.5px;
+  color: #e4bd73;
+}
+.lu-notes-wrap {
+  padding: 4px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.22);
+}
+.lu-notes {
+  margin: 0;
+  font-size: 9.5px;
+  line-height: 1.48;
+  color: var(--ak-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 实况窗四级字体缩放与透明度对齐（ADR-0236 / ADR-0244） */
+.hud.live[data-lv-style] .lu-tier {
+  font-size: calc(9.5px * var(--lv-fs-main));
+  -webkit-text-fill-color: color-mix(in srgb, var(--lv-fg-main, currentColor) var(--lv-op-main), transparent);
+}
+.hud.live[data-lv-style] .lu-pick-name {
+  font-size: calc(10.5px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .lu-opt-name {
+  font-size: calc(10px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .lu-op,
+.hud.live[data-lv-style] .lu-notes {
+  font-size: calc(9.5px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .lu-pick-name,
+.hud.live[data-lv-style] .lu-opt-name,
+.hud.live[data-lv-style] .lu-op-name,
+.hud.live[data-lv-style] .lu-band-name,
+.hud.live[data-lv-style] .lu-bond span,
+.hud.live[data-lv-style] .lu-notes {
+  -webkit-text-fill-color: color-mix(in srgb, var(--lv-fg-body, currentColor) var(--lv-op-body), transparent);
+}
+.hud.live[data-lv-style] .lu-sub,
+.hud.live[data-lv-style] .lu-orig,
+.hud.live[data-lv-style] .lu-mg-h,
+.hud.live[data-lv-style] .lu-op-init {
+  font-size: calc(8.5px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .lu-band,
+.hud.live[data-lv-style] .lu-bond,
+.hud.live[data-lv-style] .lu-ceil-line {
+  font-size: calc(9px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .lu-tag {
+  font-size: calc(8px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .lu-sub,
+.hud.live[data-lv-style] .lu-orig,
+.hud.live[data-lv-style] .lu-mg-h,
+.hud.live[data-lv-style] .lu-op-init,
+.hud.live[data-lv-style] .lu-ceil-line,
+.hud.live[data-lv-style] .lu-tag {
+  -webkit-text-fill-color: color-mix(in srgb, var(--lv-fg-aux, currentColor) var(--lv-op-aux), transparent);
 }
 </style>

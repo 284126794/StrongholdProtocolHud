@@ -1,0 +1,1933 @@
+<script setup lang="ts">
+/**
+ * 信息窗「阵容编辑」页（ADR-0244）：
+ *   · 列表态：展示已保存的预设阵容（顺序可上移 / 下移、复制、编辑、两步删除），
+ *     对局已识别禁用信息时同步标出每套阵容的本局状态（可用 / 降档 / 已排除）；
+ *   · 编辑态：设置名称、优先级梯度（T0~T3）、必需盟约与盟约任选组、
+ *     干员需求（可标必要 / 精锐）与干员任选组、上限变化降档规则、推荐开局策略与运营思路文本。
+ *
+ * 文案遵循 ADR-0063：只保留状态与数据标签，不写操作引导或内部 ID。
+ */
+import { computed, ref, watch } from "vue";
+import type { Band, Bond, ChessesFile } from "@kit/dataTypes";
+import { bondEffectText, bondGroupOf, bondsInDisplayOrder } from "@kit/bondModel";
+import { hasHudIcon, bondGlyphTransform } from "../autochessUiIcons";
+import { filterChessRows, groupChess, TIER_ROMAN, type ChessCharRow } from "../chessDex";
+import {
+  autoLineupName,
+  createEmptyLineupPreset,
+  formatExclusionSummary,
+  formatTriggeredCeiling,
+  LINEUP_TIERS,
+  type EvaluatedLineup,
+  type LineupCeilingRule,
+  type LineupMember,
+  type LineupPreset,
+  type LineupTier,
+} from "../lineupModel";
+import BandIcon from "./BandIcon.vue";
+import HudIcon from "./HudIcon.vue";
+
+const props = defineProps<{
+  lineups: readonly LineupPreset[];
+  evaluated: readonly EvaluatedLineup[];
+  banReady: boolean;
+  bannedBonds: readonly string[];
+  bannedCharIds: ReadonlySet<string> | null;
+  bonds: readonly Bond[];
+  chesses: ChessesFile | null;
+  bands: readonly Band[];
+  /** 父级工具栏控制的编辑草稿（null = 列表态） */
+  draft: LineupPreset | null;
+}>();
+
+const emit = defineEmits<{
+  edit: [preset: LineupPreset];
+  create: [];
+  duplicate: [preset: LineupPreset];
+  move: [index: number, delta: -1 | 1];
+  remove: [id: string];
+  save: [preset: LineupPreset];
+  cancel: [];
+}>();
+
+const badAvatars = ref<Set<string>>(new Set());
+function markAvatarBad(charId: string) {
+  const next = new Set(badAvatars.value);
+  next.add(charId);
+  badAvatars.value = next;
+}
+
+const confirmRemoveId = ref<string | null>(null);
+watch(
+  () => props.lineups,
+  () => {
+    confirmRemoveId.value = null;
+  },
+);
+
+/** 按核心 → 附加（含特殊）排序后的盟约表 */
+const orderedBonds = computed(() => bondsInDisplayOrder([...props.bonds]));
+const coreBonds = computed(() => orderedBonds.value.filter((b) => bondGroupOf(b) === "core"));
+const extraBonds = computed(() => orderedBonds.value.filter((b) => bondGroupOf(b) !== "core"));
+const bondMap = computed(() => new Map(props.bonds.map((b) => [b.bondId, b])));
+
+/** 棋子数据集里的全部干员（144 名） */
+const chessRows = computed(() => groupChess(props.chesses?.charChesses ?? []));
+const charMap = computed(() => new Map(chessRows.value.map((r) => [r.charId, r])));
+const bandMap = computed(() => new Map(props.bands.map((b) => [b.bandId, b])));
+
+function bondNameOf(bondId: string): string {
+  return bondMap.value.get(bondId)?.name ?? bondId;
+}
+
+function bondIconOf(bondId: string): string {
+  return bondMap.value.get(bondId)?.iconId ?? "";
+}
+
+function bondTipOf(bondId: string): string {
+  const b = bondMap.value.get(bondId);
+  if (!b) return bondId;
+  const eff = bondEffectText(b);
+  return eff ? `${b.name}\n${eff}` : b.name;
+}
+
+function charNameOf(charId: string): string {
+  return charMap.value.get(charId)?.charName ?? charId;
+}
+
+function charTierOf(charId: string): number {
+  return charMap.value.get(charId)?.tiers[0] ?? 0;
+}
+
+function charInitial(name: string): string {
+  return (name || "?").slice(0, 1);
+}
+
+function cleanBandDesc(desc: string | null | undefined): string {
+  if (!desc) return "";
+  return desc
+    .replace(/\\n/g, "\n")
+    .replace(/<\/>|<\$[^>]*>|<@[^>]*>/g, "")
+    .trim();
+}
+
+function bandTipOf(band: Band): string {
+  const desc = cleanBandDesc(band.effectDesc || band.bandDesc);
+  const head = `${band.bandName} · 生命 ${band.totalHp}`;
+  return desc ? `${head}\n${desc}` : head;
+}
+
+const evalById = computed(() => new Map(props.evaluated.map((e) => [e.preset.id, e])));
+
+function exclusionOf(ev: EvaluatedLineup): string {
+  return formatExclusionSummary(ev, {
+    bondName: bondNameOf,
+    charName: charNameOf,
+  });
+}
+
+function ceilingTriggerText(ev: EvaluatedLineup): string {
+  return ev.triggeredCeilings
+    .map((tc) => formatTriggeredCeiling(tc, { bondName: bondNameOf, charName: charNameOf }))
+    .join("；");
+}
+
+function isBondBanned(bondId: string): boolean {
+  return props.banReady && props.bannedBonds.includes(bondId);
+}
+
+function isCharBanned(charId: string): boolean {
+  return Boolean(props.banReady && props.bannedCharIds?.has(charId));
+}
+
+// ── 编辑态本地副本 ──
+const form = ref<LineupPreset>(createEmptyLineupPreset("draft"));
+
+/**
+ * 当前干员池点击的目标去向：
+ *   - `{ kind: "main" }` → 阵容固定干员 `form.members`
+ *   - `{ kind: "group", index }` → 第 `index` 个干员任选组
+ *   - `{ kind: "ceiling", index }` → 第 `index` 条上限变化规则的 `charIds`
+ */
+type OpPickTarget =
+  | { kind: "main" }
+  | { kind: "group"; index: number }
+  | { kind: "ceiling"; index: number };
+
+const opTarget = ref<OpPickTarget>({ kind: "main" });
+const opQuery = ref("");
+const opTier = ref(0);
+const opCoreFilter = ref<string[]>([]);
+const opAddFilter = ref<string[]>([]);
+const opNoCore = ref(false);
+const opFilterGroup = ref<"" | "tier" | "core" | "add">("");
+
+const bandPickerOpen = ref(false);
+const bandQuery = ref("");
+
+watch(
+  () => props.draft,
+  (d) => {
+    if (!d) return;
+    form.value = JSON.parse(JSON.stringify(d)) as LineupPreset;
+    opTarget.value = { kind: "main" };
+    opQuery.value = "";
+    opTier.value = 0;
+    opCoreFilter.value = [];
+    opAddFilter.value = [];
+    opNoCore.value = false;
+    opFilterGroup.value = "";
+    bandPickerOpen.value = false;
+    bandQuery.value = "";
+  },
+  { immediate: true },
+);
+
+const autoNamePlaceholder = computed(() =>
+  autoLineupName(
+    {
+      name: "",
+      requiredBonds: form.value.requiredBonds,
+      bondGroups: form.value.bondGroups,
+    },
+    bondNameOf,
+  ),
+);
+
+function setTier(t: LineupTier) {
+  form.value.tier = t;
+}
+
+function toggleRequiredBond(bondId: string) {
+  const idx = form.value.requiredBonds.indexOf(bondId);
+  if (idx >= 0) form.value.requiredBonds.splice(idx, 1);
+  else form.value.requiredBonds.push(bondId);
+}
+
+// ── 盟约任选组 ──
+function addBondGroup() {
+  form.value.bondGroups.push({ need: 1, bondIds: [] });
+}
+
+function removeBondGroup(index: number) {
+  form.value.bondGroups.splice(index, 1);
+}
+
+function toggleBondInGroup(groupIndex: number, bondId: string) {
+  const g = form.value.bondGroups[groupIndex];
+  if (!g) return;
+  const idx = g.bondIds.indexOf(bondId);
+  if (idx >= 0) g.bondIds.splice(idx, 1);
+  else g.bondIds.push(bondId);
+  g.need = Math.max(1, Math.min(Math.max(1, g.bondIds.length), g.need));
+}
+
+function shiftBondGroupNeed(groupIndex: number, delta: number) {
+  const g = form.value.bondGroups[groupIndex];
+  if (!g) return;
+  const max = Math.max(1, g.bondIds.length);
+  g.need = Math.min(max, Math.max(1, g.need + delta));
+}
+
+// ── 固定干员与干员任选组 ──
+function toggleMemberRequired(m: LineupMember) {
+  m.required = !m.required;
+}
+
+function toggleMemberElite(m: LineupMember) {
+  m.elite = !m.elite;
+}
+
+function removeMainMember(charId: string) {
+  form.value.members = form.value.members.filter((m) => m.charId !== charId);
+}
+
+function addMemberGroup() {
+  form.value.memberGroups.push({ need: 1, required: true, members: [] });
+  opTarget.value = { kind: "group", index: form.value.memberGroups.length - 1 };
+}
+
+function removeMemberGroup(index: number) {
+  form.value.memberGroups.splice(index, 1);
+  if (opTarget.value.kind === "group") {
+    opTarget.value = { kind: "main" };
+  }
+}
+
+function shiftMemberGroupNeed(index: number, delta: number) {
+  const g = form.value.memberGroups[index];
+  if (!g) return;
+  const max = Math.max(1, g.members.length);
+  g.need = Math.min(max, Math.max(1, g.need + delta));
+}
+
+function removeGroupMember(groupIndex: number, charId: string) {
+  const g = form.value.memberGroups[groupIndex];
+  if (!g) return;
+  g.members = g.members.filter((m) => m.charId !== charId);
+  g.need = Math.min(Math.max(1, g.members.length), Math.max(1, g.need));
+}
+
+// ── 上限变化规则 ──
+let ceilSeq = 0;
+function addCeilingRule() {
+  ceilSeq += 1;
+  const rule: LineupCeilingRule = {
+    id: `ceil_${Date.now().toString(36)}_${ceilSeq}`,
+    bondIds: [],
+    charIds: [],
+    drop: 1,
+    note: "",
+  };
+  form.value.ceilingRules.push(rule);
+}
+
+function removeCeilingRule(index: number) {
+  form.value.ceilingRules.splice(index, 1);
+  if (opTarget.value.kind === "ceiling") {
+    opTarget.value = { kind: "main" };
+  }
+}
+
+function toggleCeilingBond(index: number, bondId: string) {
+  const r = form.value.ceilingRules[index];
+  if (!r) return;
+  const at = r.bondIds.indexOf(bondId);
+  if (at >= 0) r.bondIds.splice(at, 1);
+  else r.bondIds.push(bondId);
+}
+
+function removeCeilingChar(index: number, charId: string) {
+  const r = form.value.ceilingRules[index];
+  if (!r) return;
+  r.charIds = r.charIds.filter((id) => id !== charId);
+}
+
+function shiftCeilingDrop(index: number, delta: number) {
+  const r = form.value.ceilingRules[index];
+  if (!r) return;
+  r.drop = Math.min(4, Math.max(1, r.drop + delta));
+}
+
+// ── 推荐开局策略 ──
+const filteredBands = computed(() => {
+  const q = bandQuery.value.trim().toLowerCase();
+  if (!q) return props.bands;
+  return props.bands.filter(
+    (b) =>
+      b.bandName.toLowerCase().includes(q) ||
+      cleanBandDesc(b.effectDesc).toLowerCase().includes(q),
+  );
+});
+
+function toggleBand(bandId: string) {
+  const idx = form.value.bandIds.indexOf(bandId);
+  if (idx >= 0) form.value.bandIds.splice(idx, 1);
+  else form.value.bandIds.push(bandId);
+}
+
+// ── 干员池过滤与点击分配 ──
+const filteredOps = computed<ChessCharRow[]>(() => {
+  const base = filterChessRows(chessRows.value, {
+    tier: opTier.value,
+    cores: opCoreFilter.value,
+    adds: opAddFilter.value,
+    noCore: opNoCore.value,
+  });
+  const q = opQuery.value.trim().toLowerCase();
+  if (!q) return base;
+  return base.filter((r) => r.charName.toLowerCase().includes(q));
+});
+
+const opHasFilter = computed(
+  () =>
+    opTier.value !== 0 ||
+    opCoreFilter.value.length > 0 ||
+    opAddFilter.value.length > 0 ||
+    opNoCore.value ||
+    opQuery.value.trim().length > 0,
+);
+
+function clearOpFilter() {
+  opTier.value = 0;
+  opCoreFilter.value = [];
+  opAddFilter.value = [];
+  opNoCore.value = false;
+  opQuery.value = "";
+}
+
+function toggleOpCoreFilter(bondId: string) {
+  opNoCore.value = false;
+  const idx = opCoreFilter.value.indexOf(bondId);
+  if (idx >= 0) opCoreFilter.value.splice(idx, 1);
+  else opCoreFilter.value.push(bondId);
+}
+
+function toggleOpNoCore() {
+  opNoCore.value = !opNoCore.value;
+  if (opNoCore.value) opCoreFilter.value = [];
+}
+
+function toggleOpAddFilter(bondId: string) {
+  const idx = opAddFilter.value.indexOf(bondId);
+  if (idx >= 0) opAddFilter.value.splice(idx, 1);
+  else opAddFilter.value.push(bondId);
+}
+
+function isOpPickedInTarget(charId: string): boolean {
+  const t = opTarget.value;
+  if (t.kind === "main") return form.value.members.some((m) => m.charId === charId);
+  if (t.kind === "group") {
+    return form.value.memberGroups[t.index]?.members.some((m) => m.charId === charId) ?? false;
+  }
+  return form.value.ceilingRules[t.index]?.charIds.includes(charId) ?? false;
+}
+
+function pickOperatorFromPool(charId: string) {
+  const t = opTarget.value;
+  if (t.kind === "main") {
+    const idx = form.value.members.findIndex((m) => m.charId === charId);
+    if (idx >= 0) form.value.members.splice(idx, 1);
+    else form.value.members.push({ charId });
+    return;
+  }
+  if (t.kind === "group") {
+    const g = form.value.memberGroups[t.index];
+    if (!g) return;
+    const idx = g.members.findIndex((m) => m.charId === charId);
+    if (idx >= 0) g.members.splice(idx, 1);
+    else g.members.push({ charId });
+    g.need = Math.min(Math.max(1, g.members.length), Math.max(1, g.need));
+    return;
+  }
+  const r = form.value.ceilingRules[t.index];
+  if (!r) return;
+  const idx = r.charIds.indexOf(charId);
+  if (idx >= 0) r.charIds.splice(idx, 1);
+  else r.charIds.push(charId);
+}
+
+const opTargetLabel = computed(() => {
+  const t = opTarget.value;
+  if (t.kind === "group") return `任选组 #${t.index + 1}`;
+  if (t.kind === "ceiling") return `上限规则 #${t.index + 1}`;
+  return "阵容固定干员";
+});
+
+function buildNormalizedDraft(): LineupPreset {
+  const raw = form.value;
+  const finalName = autoLineupName(raw, bondNameOf);
+  return {
+    ...raw,
+    name: finalName,
+    bondGroups: raw.bondGroups
+      .filter((g) => g.bondIds.length > 0)
+      .map((g) => ({
+        need: Math.min(g.bondIds.length, Math.max(1, g.need)),
+        bondIds: [...new Set(g.bondIds)],
+      })),
+    memberGroups: raw.memberGroups
+      .filter((g) => g.members.length > 0)
+      .map((g) => ({
+        need: Math.min(g.members.length, Math.max(1, g.need)),
+        required: g.required !== false,
+        members: g.members.map((m) => (m.elite ? { charId: m.charId, elite: true } : { charId: m.charId })),
+      })),
+    ceilingRules: raw.ceilingRules
+      .filter((r) => r.bondIds.length > 0 || r.charIds.length > 0)
+      .map((r) => ({
+        id: r.id,
+        bondIds: [...new Set(r.bondIds)],
+        charIds: [...new Set(r.charIds)],
+        drop: Math.min(4, Math.max(1, r.drop)),
+        ...(r.note?.trim() ? { note: r.note.trim() } : {}),
+      })),
+    bandIds: [...new Set(raw.bandIds)],
+    notes: raw.notes.trim(),
+  };
+}
+
+function submitSave() {
+  emit("save", buildNormalizedDraft());
+}
+
+defineExpose({ submitSave });
+</script>
+
+<template>
+  <div class="lt-root">
+    <!-- ── 列表态 ── -->
+    <template v-if="!draft">
+      <p v-if="!lineups.length" class="lt-empty">还没有预设阵容</p>
+
+      <div v-else class="lt-list">
+        <article
+          v-for="(p, idx) in lineups"
+          :key="p.id"
+          class="lt-card"
+          :class="{
+            excluded: banReady && evalById.get(p.id)?.excluded,
+            dropped: banReady && !evalById.get(p.id)?.excluded && (evalById.get(p.id)?.totalDrop ?? 0) > 0,
+          }"
+        >
+          <div class="lt-card-head">
+            <span
+              class="lt-tier"
+              :class="`is-t${Math.min(
+                banReady && !evalById.get(p.id)?.excluded
+                  ? (evalById.get(p.id)?.effectiveRank ?? 1)
+                  : LINEUP_TIERS.indexOf(p.tier),
+                4,
+              )}`"
+            >
+              {{
+                banReady && !evalById.get(p.id)?.excluded
+                  ? evalById.get(p.id)?.effectiveTier
+                  : p.tier
+              }}
+            </span>
+            <strong class="lt-card-name">{{ p.name }}</strong>
+            <span
+              v-if="banReady && evalById.get(p.id) && !evalById.get(p.id)!.excluded && evalById.get(p.id)!.totalDrop === 0"
+              class="lt-status ok"
+            >
+              本局可用
+            </span>
+
+            <span class="grow" />
+            <div class="lt-acts">
+              <button
+                type="button"
+                class="lt-act"
+                :disabled="idx === 0"
+                title="上移"
+                @click="emit('move', idx, -1)"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                class="lt-act"
+                :disabled="idx === lineups.length - 1"
+                title="下移"
+                @click="emit('move', idx, 1)"
+              >
+                ↓
+              </button>
+              <button type="button" class="lt-act" @click="emit('duplicate', p)">复制</button>
+              <button type="button" class="lt-act primary" @click="emit('edit', p)">编辑</button>
+              <button
+                v-if="confirmRemoveId === p.id"
+                type="button"
+                class="lt-act danger armed"
+                @click="emit('remove', p.id)"
+              >
+                确认删除
+              </button>
+              <button
+                v-else
+                type="button"
+                class="lt-act danger"
+                @click="confirmRemoveId = p.id"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="
+              banReady &&
+              evalById.get(p.id) &&
+              (evalById.get(p.id)!.excluded || evalById.get(p.id)!.totalDrop > 0)
+            "
+            class="lt-status-banner"
+            :class="evalById.get(p.id)!.excluded ? 'bad' : 'warn'"
+          >
+            <template v-if="evalById.get(p.id)!.excluded">
+              已排除 · {{ exclusionOf(evalById.get(p.id)!) }}
+            </template>
+            <template v-else>
+              原 {{ p.tier }} · {{ ceilingTriggerText(evalById.get(p.id)!) }}
+            </template>
+          </div>
+
+          <!-- 必需盟约与盟约任选组 -->
+          <div v-if="p.requiredBonds.length || p.bondGroups.length" class="lt-row">
+            <span class="lt-k">盟约</span>
+            <div class="lt-tags">
+              <span
+                v-for="bid in p.requiredBonds"
+                :key="bid"
+                class="lt-bond"
+                :class="{ banned: isBondBanned(bid) }"
+                :title="bondTipOf(bid)"
+              >
+                <HudIcon
+                  v-if="hasHudIcon('bond', bondIconOf(bid))"
+                  kind="bond"
+                  :name="bondIconOf(bid)"
+                  :size="13"
+                  :transform="bondGlyphTransform(bid)"
+                />
+                {{ bondNameOf(bid) }}
+              </span>
+              <span
+                v-for="(bg, gi) in p.bondGroups"
+                :key="`bg-${gi}`"
+                class="lt-bgroup"
+              >
+                <em>任{{ bg.need }}</em>
+                <span
+                  v-for="bid in bg.bondIds"
+                  :key="bid"
+                  class="lt-bond"
+                  :class="{ banned: isBondBanned(bid) }"
+                  :title="bondTipOf(bid)"
+                >
+                  {{ bondNameOf(bid) }}
+                </span>
+              </span>
+            </div>
+          </div>
+
+          <!-- 推荐策略 -->
+          <div v-if="p.bandIds.length" class="lt-row">
+            <span class="lt-k">策略</span>
+            <div class="lt-tags">
+              <span
+                v-for="sid in p.bandIds"
+                :key="sid"
+                class="lt-band"
+                :title="bandMap.get(sid) ? bandTipOf(bandMap.get(sid)!) : undefined"
+              >
+                <BandIcon
+                  :icon-id="bandMap.get(sid)?.bandIconId ?? null"
+                  :name="bandMap.get(sid)?.bandName ?? sid"
+                  :size="18"
+                />
+                {{ bandMap.get(sid)?.bandName ?? sid }}
+              </span>
+            </div>
+          </div>
+
+          <!-- 干员需求 -->
+          <div v-if="p.members.length || p.memberGroups.length" class="lt-row">
+            <span class="lt-k">干员</span>
+            <div class="lt-ops">
+              <span
+                v-for="m in p.members"
+                :key="m.charId"
+                class="lt-op"
+                :class="{ elite: m.elite, req: m.required, banned: isCharBanned(m.charId) }"
+              >
+                <span class="lt-op-face">
+                  <img
+                    v-if="!badAvatars.has(m.charId)"
+                    :src="`/avatar/${m.charId}.png`"
+                    alt=""
+                    loading="lazy"
+                    @error="markAvatarBad(m.charId)"
+                  />
+                  <span v-else class="lt-op-letter">{{ charInitial(charNameOf(m.charId)) }}</span>
+                </span>
+                <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
+                <i v-if="m.required" class="lt-badge req">必</i>
+                <i v-if="isCharBanned(m.charId)" class="lt-badge ban">禁</i>
+              </span>
+              <span
+                v-for="(mg, gi) in p.memberGroups"
+                :key="`mg-${gi}`"
+                class="lt-mgroup"
+              >
+                <em class="lt-mg-tag">任{{ mg.need }}</em>
+                <span
+                  v-for="m in mg.members"
+                  :key="m.charId"
+                  class="lt-op"
+                  :class="{ elite: m.elite, banned: isCharBanned(m.charId) }"
+                >
+                  <span class="lt-op-face">
+                    <img
+                      v-if="!badAvatars.has(m.charId)"
+                      :src="`/avatar/${m.charId}.png`"
+                      alt=""
+                      loading="lazy"
+                      @error="markAvatarBad(m.charId)"
+                    />
+                    <span v-else class="lt-op-letter">{{ charInitial(charNameOf(m.charId)) }}</span>
+                  </span>
+                  <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
+                  <i v-if="isCharBanned(m.charId)" class="lt-badge ban">禁</i>
+                </span>
+              </span>
+            </div>
+          </div>
+
+          <!-- 上限变化规则摘要 -->
+          <div v-if="p.ceilingRules.length" class="lt-row">
+            <span class="lt-k">上限</span>
+            <div class="lt-tags">
+              <span
+                v-for="r in p.ceilingRules"
+                :key="r.id"
+                class="lt-ceil-tag"
+              >
+                缺
+                {{
+                  [
+                    ...r.bondIds.map(bondNameOf),
+                    ...r.charIds.map(charNameOf),
+                  ].join(" / ")
+                }}
+                → -{{ r.drop }}档<template v-if="r.note">（{{ r.note }}）</template>
+              </span>
+            </div>
+          </div>
+
+          <!-- 运营思路摘要 -->
+          <p v-if="p.notes" class="lt-notes-preview">{{ p.notes }}</p>
+        </article>
+      </div>
+    </template>
+
+    <!-- ── 编辑态 ── -->
+    <div v-else class="lt-editor">
+      <!-- 1. 名称与优先级梯度 -->
+      <div class="lt-block">
+        <div class="lt-form-row">
+          <label class="lt-field grow">
+            <span class="lt-label">阵容名称</span>
+            <input
+              v-model="form.name"
+              class="lt-input"
+              type="text"
+              maxlength="48"
+              :placeholder="autoNamePlaceholder"
+            />
+          </label>
+          <div class="lt-field">
+            <span class="lt-label">优先级梯度</span>
+            <div class="lt-seg">
+              <button
+                v-for="t in LINEUP_TIERS"
+                :key="t"
+                type="button"
+                class="lt-seg-btn"
+                :class="{ on: form.tier === t }"
+                @click="setTier(t)"
+              >
+                {{ t }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. 盟约禁用条件 -->
+      <div class="lt-block">
+        <div class="lt-sec-head">
+          <span class="lt-label">必需盟约（被禁即排除）</span>
+          <span class="lt-count">{{ form.requiredBonds.length }} 个</span>
+          <span class="grow" />
+          <button type="button" class="lt-mini-btn" @click="addBondGroup">+ 盟约任选组</button>
+        </div>
+
+        <div class="lt-bond-section">
+          <span class="lt-sub-k">核心</span>
+          <div class="lt-chip-wrap">
+            <button
+              v-for="b in coreBonds"
+              :key="b.bondId"
+              type="button"
+              class="lt-bchip"
+              :class="{ on: form.requiredBonds.includes(b.bondId), banned: isBondBanned(b.bondId) }"
+              :title="bondTipOf(b.bondId)"
+              @click="toggleRequiredBond(b.bondId)"
+            >
+              <HudIcon
+                v-if="hasHudIcon('bond', b.iconId)"
+                kind="bond"
+                :name="b.iconId"
+                :size="13"
+                :transform="bondGlyphTransform(b.bondId)"
+              />
+              {{ b.name }}
+            </button>
+          </div>
+        </div>
+
+        <div class="lt-bond-section">
+          <span class="lt-sub-k">附加</span>
+          <div class="lt-chip-wrap">
+            <button
+              v-for="b in extraBonds"
+              :key="b.bondId"
+              type="button"
+              class="lt-bchip"
+              :class="{ on: form.requiredBonds.includes(b.bondId), banned: isBondBanned(b.bondId) }"
+              :title="bondTipOf(b.bondId)"
+              @click="toggleRequiredBond(b.bondId)"
+            >
+              <HudIcon
+                v-if="hasHudIcon('bond', b.iconId)"
+                kind="bond"
+                :name="b.iconId"
+                :size="13"
+                :transform="bondGlyphTransform(b.bondId)"
+              />
+              {{ b.name }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 盟约任选条件组 -->
+        <div
+          v-for="(bg, gi) in form.bondGroups"
+          :key="`ebg-${gi}`"
+          class="lt-subcard"
+        >
+          <div class="lt-subcard-head">
+            <span class="lt-sub-title">盟约任选组 #{{ gi + 1 }}</span>
+            <span class="lt-stepper">
+              至少可用
+              <button type="button" :disabled="bg.need <= 1" @click="shiftBondGroupNeed(gi, -1)">−</button>
+              <b>{{ bg.need }}</b>
+              <button
+                type="button"
+                :disabled="bg.need >= Math.max(1, bg.bondIds.length)"
+                @click="shiftBondGroupNeed(gi, 1)"
+              >
+                +
+              </button>
+              / {{ bg.bondIds.length }}
+            </span>
+            <span class="grow" />
+            <button type="button" class="lt-del-inline" @click="removeBondGroup(gi)">删除组</button>
+          </div>
+          <div class="lt-chip-wrap">
+            <button
+              v-for="b in orderedBonds"
+              :key="b.bondId"
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: bg.bondIds.includes(b.bondId) }"
+              @click="toggleBondInGroup(gi, b.bondId)"
+            >
+              {{ b.name }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. 上限变化规则（降档不排除） -->
+      <div class="lt-block">
+        <div class="lt-sec-head">
+          <span class="lt-label">上限变化（缺席降档，不排除）</span>
+          <span class="lt-count">{{ form.ceilingRules.length }} 条</span>
+          <span class="grow" />
+          <button type="button" class="lt-mini-btn" @click="addCeilingRule">+ 上限规则</button>
+        </div>
+
+        <div
+          v-for="(rule, ri) in form.ceilingRules"
+          :key="rule.id"
+          class="lt-subcard"
+          :class="{ active: opTarget.kind === 'ceiling' && opTarget.index === ri }"
+        >
+          <div class="lt-subcard-head">
+            <span class="lt-sub-title">上限规则 #{{ ri + 1 }}</span>
+            <span class="lt-stepper">
+              缺席降
+              <button type="button" :disabled="rule.drop <= 1" @click="shiftCeilingDrop(ri, -1)">−</button>
+              <b>{{ rule.drop }}</b>
+              <button type="button" :disabled="rule.drop >= 4" @click="shiftCeilingDrop(ri, 1)">+</button>
+              档
+            </span>
+            <span class="grow" />
+            <button
+              type="button"
+              class="lt-mini-btn"
+              :class="{ on: opTarget.kind === 'ceiling' && opTarget.index === ri }"
+              @click="
+                opTarget =
+                  opTarget.kind === 'ceiling' && opTarget.index === ri
+                    ? { kind: 'main' }
+                    : { kind: 'ceiling', index: ri }
+              "
+            >
+              {{ opTarget.kind === "ceiling" && opTarget.index === ri ? "选人中" : "选上限干员" }}
+            </button>
+            <button type="button" class="lt-del-inline" @click="removeCeilingRule(ri)">删除</button>
+          </div>
+
+          <div class="lt-chip-wrap">
+            <button
+              v-for="b in orderedBonds"
+              :key="b.bondId"
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: rule.bondIds.includes(b.bondId) }"
+              @click="toggleCeilingBond(ri, b.bondId)"
+            >
+              {{ b.name }}
+            </button>
+          </div>
+
+          <div v-if="rule.charIds.length" class="lt-picked-ops">
+            <span v-for="cid in rule.charIds" :key="cid" class="lt-edit-op">
+              <span class="lt-op-face">
+                <img
+                  v-if="!badAvatars.has(cid)"
+                  :src="`/avatar/${cid}.png`"
+                  alt=""
+                  loading="lazy"
+                  @error="markAvatarBad(cid)"
+                />
+                <span v-else class="lt-op-letter">{{ charInitial(charNameOf(cid)) }}</span>
+              </span>
+              <span class="lt-op-name">{{ charNameOf(cid) }}</span>
+              <button type="button" class="lt-op-x" @click="removeCeilingChar(ri, cid)">×</button>
+            </span>
+          </div>
+
+          <input
+            v-model="rule.note"
+            class="lt-input sm"
+            type="text"
+            maxlength="120"
+            placeholder="变阵说明（可选，如：无谢拉格转纯叙拉古）"
+          />
+        </div>
+      </div>
+
+      <!-- 4. 推荐策略与运营思路 -->
+      <div class="lt-block">
+        <div class="lt-sec-head">
+          <span class="lt-label">推荐开局策略（可空）</span>
+          <span class="lt-count">{{ form.bandIds.length ? `${form.bandIds.length} 个` : "未指定" }}</span>
+          <span class="grow" />
+          <button
+            type="button"
+            class="lt-mini-btn"
+            :class="{ on: bandPickerOpen }"
+            @click="bandPickerOpen = !bandPickerOpen"
+          >
+            {{ bandPickerOpen ? "收起策略库" : "选择策略" }}
+          </button>
+        </div>
+
+        <div v-if="form.bandIds.length" class="lt-tags">
+          <span
+            v-for="sid in form.bandIds"
+            :key="sid"
+            class="lt-band editable"
+            :title="bandMap.get(sid) ? bandTipOf(bandMap.get(sid)!) : undefined"
+          >
+            <BandIcon
+              :icon-id="bandMap.get(sid)?.bandIconId ?? null"
+              :name="bandMap.get(sid)?.bandName ?? sid"
+              :size="18"
+            />
+            {{ bandMap.get(sid)?.bandName ?? sid }}
+            <button type="button" class="lt-op-x" @click="toggleBand(sid)">×</button>
+          </span>
+        </div>
+
+        <div v-if="bandPickerOpen" class="lt-band-picker">
+          <input
+            v-model="bandQuery"
+            class="lt-input sm"
+            type="text"
+            placeholder="筛选策略名称或效果"
+          />
+          <div class="lt-band-grid">
+            <button
+              v-for="b in filteredBands"
+              :key="b.bandId"
+              type="button"
+              class="lt-band-opt"
+              :class="{ on: form.bandIds.includes(b.bandId) }"
+              :title="bandTipOf(b)"
+              @click="toggleBand(b.bandId)"
+            >
+              <BandIcon :icon-id="b.bandIconId" :name="b.bandName" :size="22" />
+              <span class="lt-band-opt-name">{{ b.bandName }}</span>
+            </button>
+          </div>
+        </div>
+
+        <label class="lt-field">
+          <span class="lt-label">运营思路</span>
+          <textarea
+            v-model="form.notes"
+            class="lt-textarea"
+            rows="4"
+            maxlength="2000"
+            placeholder="前中期过渡、搜卡节奏、核心站位与变阵思路"
+          />
+        </label>
+      </div>
+
+      <!-- 5. 阵容干员需求 + 数据集干员池 -->
+      <div class="lt-block">
+        <div class="lt-sec-head">
+          <span class="lt-label">阵容干员需求</span>
+          <span class="lt-count">{{ form.members.length }} 名</span>
+          <span class="grow" />
+          <button
+            v-if="opTarget.kind !== 'main'"
+            type="button"
+            class="lt-mini-btn on"
+            @click="opTarget = { kind: 'main' }"
+          >
+            切回固定干员
+          </button>
+          <button type="button" class="lt-mini-btn" @click="addMemberGroup">+ 干员任选组</button>
+        </div>
+
+        <div v-if="form.members.length" class="lt-picked-ops">
+          <span
+            v-for="m in form.members"
+            :key="m.charId"
+            class="lt-edit-op"
+            :class="{ elite: m.elite, req: m.required }"
+          >
+            <span class="lt-op-face">
+              <img
+                v-if="!badAvatars.has(m.charId)"
+                :src="`/avatar/${m.charId}.png`"
+                alt=""
+                loading="lazy"
+                @error="markAvatarBad(m.charId)"
+              />
+              <span v-else class="lt-op-letter">{{ charInitial(charNameOf(m.charId)) }}</span>
+            </span>
+            <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
+            <button
+              type="button"
+              class="lt-flag"
+              :class="{ on: m.required }"
+              title="必要干员（被禁时整套阵容排除）"
+              @click="toggleMemberRequired(m)"
+            >
+              必
+            </button>
+            <button
+              type="button"
+              class="lt-flag elite"
+              :class="{ on: m.elite }"
+              title="目标精锐"
+              @click="toggleMemberElite(m)"
+            >
+              精
+            </button>
+            <button type="button" class="lt-op-x" @click="removeMainMember(m.charId)">×</button>
+          </span>
+        </div>
+        <p v-else class="lt-muted">未添加固定干员</p>
+
+        <!-- 干员任选组 -->
+        <div
+          v-for="(mg, gi) in form.memberGroups"
+          :key="`emg-${gi}`"
+          class="lt-subcard"
+          :class="{ active: opTarget.kind === 'group' && opTarget.index === gi }"
+        >
+          <div class="lt-subcard-head">
+            <span class="lt-sub-title">干员任选组 #{{ gi + 1 }}</span>
+            <span class="lt-stepper">
+              任选
+              <button type="button" :disabled="mg.need <= 1" @click="shiftMemberGroupNeed(gi, -1)">−</button>
+              <b>{{ mg.need }}</b>
+              <button
+                type="button"
+                :disabled="mg.need >= Math.max(1, mg.members.length)"
+                @click="shiftMemberGroupNeed(gi, 1)"
+              >
+                +
+              </button>
+              / {{ mg.members.length }}
+            </span>
+            <label class="lt-chk">
+              <input v-model="mg.required" type="checkbox" />
+              必要组
+            </label>
+            <span class="grow" />
+            <button
+              type="button"
+              class="lt-mini-btn"
+              :class="{ on: opTarget.kind === 'group' && opTarget.index === gi }"
+              @click="
+                opTarget =
+                  opTarget.kind === 'group' && opTarget.index === gi
+                    ? { kind: 'main' }
+                    : { kind: 'group', index: gi }
+              "
+            >
+              {{ opTarget.kind === "group" && opTarget.index === gi ? "选人中" : "往本组加人" }}
+            </button>
+            <button type="button" class="lt-del-inline" @click="removeMemberGroup(gi)">删除组</button>
+          </div>
+          <div v-if="mg.members.length" class="lt-picked-ops">
+            <span
+              v-for="m in mg.members"
+              :key="m.charId"
+              class="lt-edit-op"
+              :class="{ elite: m.elite }"
+            >
+              <span class="lt-op-face">
+                <img
+                  v-if="!badAvatars.has(m.charId)"
+                  :src="`/avatar/${m.charId}.png`"
+                  alt=""
+                  loading="lazy"
+                  @error="markAvatarBad(m.charId)"
+                />
+                <span v-else class="lt-op-letter">{{ charInitial(charNameOf(m.charId)) }}</span>
+              </span>
+              <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
+              <button
+                type="button"
+                class="lt-flag elite"
+                :class="{ on: m.elite }"
+                title="目标精锐"
+                @click="toggleMemberElite(m)"
+              >
+                精
+              </button>
+              <button type="button" class="lt-op-x" @click="removeGroupMember(gi, m.charId)">×</button>
+            </span>
+          </div>
+          <p v-else class="lt-muted">未添加组员</p>
+        </div>
+
+        <!-- 数据集干员选择器 -->
+        <div class="lt-pool-box">
+          <div class="lt-pool-bar">
+            <span class="lt-target-tag">当前加入：{{ opTargetLabel }}</span>
+            <input
+              v-model="opQuery"
+              class="lt-input sm grow"
+              type="text"
+              placeholder="筛选干员名"
+            />
+            <button
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opFilterGroup === 'tier' || opTier > 0 }"
+              @click="opFilterGroup = opFilterGroup === 'tier' ? '' : 'tier'"
+            >
+              等阶 · {{ opTier ? TIER_ROMAN[opTier] : "全部" }}
+            </button>
+            <button
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opFilterGroup === 'core' || opCoreFilter.length > 0 || opNoCore }"
+              @click="opFilterGroup = opFilterGroup === 'core' ? '' : 'core'"
+            >
+              核心{{ opCoreFilter.length ? ` · ${opCoreFilter.length}` : opNoCore ? " · 无" : "" }}
+            </button>
+            <button
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opFilterGroup === 'add' || opAddFilter.length > 0 }"
+              @click="opFilterGroup = opFilterGroup === 'add' ? '' : 'add'"
+            >
+              附加{{ opAddFilter.length ? ` · ${opAddFilter.length}` : "" }}
+            </button>
+            <button v-if="opHasFilter" type="button" class="lt-del-inline" @click="clearOpFilter">
+              清空
+            </button>
+          </div>
+
+          <div v-if="opFilterGroup === 'tier'" class="lt-chip-wrap">
+            <button
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opTier === 0 }"
+              @click="opTier = 0"
+            >
+              全部
+            </button>
+            <button
+              v-for="t in [1, 2, 3, 4, 5, 6]"
+              :key="t"
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opTier === t }"
+              @click="opTier = t"
+            >
+              {{ TIER_ROMAN[t] }}
+            </button>
+          </div>
+          <div v-else-if="opFilterGroup === 'core'" class="lt-chip-wrap">
+            <button
+              v-for="b in coreBonds"
+              :key="b.bondId"
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opCoreFilter.includes(b.bondId) }"
+              @click="toggleOpCoreFilter(b.bondId)"
+            >
+              {{ b.name }}
+            </button>
+            <button
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opNoCore }"
+              @click="toggleOpNoCore"
+            >
+              无核心
+            </button>
+          </div>
+          <div v-else-if="opFilterGroup === 'add'" class="lt-chip-wrap">
+            <button
+              v-for="b in extraBonds"
+              :key="b.bondId"
+              type="button"
+              class="lt-bchip sm"
+              :class="{ on: opAddFilter.includes(b.bondId) }"
+              @click="toggleOpAddFilter(b.bondId)"
+            >
+              {{ b.name }}
+            </button>
+          </div>
+
+          <p v-if="!filteredOps.length" class="lt-muted">没有符合的干员</p>
+          <div v-else class="lt-pool-grid">
+            <button
+              v-for="row in filteredOps"
+              :key="row.charId"
+              type="button"
+              class="lt-pool-tile"
+              :class="{
+                picked: isOpPickedInTarget(row.charId),
+                banned: isCharBanned(row.charId),
+              }"
+              :title="`${row.charName} · ${row.tiers.map((t) => TIER_ROMAN[t]).join('/')} · ${(row.pieces[0]?.bondNames ?? []).join('、')}`"
+              @click="pickOperatorFromPool(row.charId)"
+            >
+              <span class="lt-pool-face">
+                <img
+                  v-if="!badAvatars.has(row.charId)"
+                  :src="`/avatar/${row.charId}.png`"
+                  alt=""
+                  loading="lazy"
+                  @error="markAvatarBad(row.charId)"
+                />
+                <span v-else class="lt-op-letter">{{ charInitial(row.charName) }}</span>
+                <b class="lt-pool-tier">{{ TIER_ROMAN[row.tiers[0]] ?? charTierOf(row.charId) }}</b>
+              </span>
+              <span class="lt-pool-name">{{ row.charName }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="lt-foot">
+        <button type="button" class="lt-act" @click="emit('cancel')">取消</button>
+        <button type="button" class="lt-act primary" @click="submitSave">保存阵容</button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.lt-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 0 18px;
+}
+.grow {
+  flex: 1;
+}
+.lt-empty {
+  margin: 18px 0;
+  text-align: center;
+  color: var(--ia-text-3);
+  font-size: 12px;
+}
+.lt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 8px;
+  background: var(--ia-bg-1);
+}
+.lt-card.excluded {
+  opacity: 0.62;
+}
+.lt-card.dropped {
+  border-color: rgba(217, 174, 98, 0.42);
+}
+.lt-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.lt-tier {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--ia-raise);
+  color: var(--ia-text);
+  border: 1px solid var(--ia-line-3);
+}
+.lt-tier.is-t0 {
+  background: rgba(226, 176, 78, 0.2);
+  border-color: rgba(226, 176, 78, 0.6);
+  color: #f4cc74;
+}
+.lt-tier.is-t1 {
+  background: rgba(114, 176, 229, 0.18);
+  border-color: rgba(114, 176, 229, 0.52);
+  color: #9dd0fa;
+}
+.lt-tier.is-t2 {
+  background: rgba(132, 198, 155, 0.16);
+  border-color: rgba(132, 198, 155, 0.45);
+  color: #a5dfba;
+}
+.lt-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ia-text);
+}
+.lt-status {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lt-status.ok {
+  background: rgba(91, 201, 138, 0.14);
+  color: #82dba9;
+}
+.lt-status-banner {
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.lt-status-banner.warn {
+  border-left: 2px solid rgba(226, 176, 78, 0.72);
+  background: rgba(226, 176, 78, 0.12);
+  color: #ebd08f;
+}
+.lt-status-banner.bad {
+  border-left: 2px solid rgba(214, 106, 94, 0.72);
+  background: rgba(214, 106, 94, 0.12);
+  color: #e29b93;
+}
+.lt-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.lt-act {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 5px;
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.lt-act:hover:not(:disabled) {
+  border-color: var(--ia-line-3);
+  color: var(--ia-text);
+}
+.lt-act:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.lt-act.primary {
+  border-color: var(--ia-accent-dim);
+  background: rgba(159, 180, 204, 0.16);
+  color: var(--ia-text);
+}
+.lt-act.danger {
+  color: #d69c8c;
+}
+.lt-act.danger.armed {
+  border-color: rgba(214, 106, 94, 0.65);
+  background: rgba(196, 43, 28, 0.25);
+  color: #ffb8b0;
+}
+.lt-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.lt-k {
+  flex: none;
+  width: 30px;
+  padding-top: 2px;
+  font-size: 11px;
+  color: var(--ia-text-3);
+}
+.lt-tags,
+.lt-ops {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.lt-bond {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ia-line-2);
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font-size: 11px;
+}
+.lt-bond.banned {
+  opacity: 0.48;
+  text-decoration: line-through;
+}
+.lt-bgroup,
+.lt-mgroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px;
+  border: 1px dashed var(--ia-line-3);
+  border-radius: 5px;
+}
+.lt-bgroup em,
+.lt-mg-tag {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--ia-accent);
+  padding: 0 2px;
+}
+.lt-band {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px 0 3px;
+  border-radius: 11px;
+  border: 1px solid var(--ia-line-2);
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font-size: 11px;
+}
+.lt-op {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 5px 0 2px;
+  border-radius: 5px;
+  border: 1px solid var(--ia-line-2);
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font-size: 11px;
+}
+.lt-op.elite,
+.lt-edit-op.elite {
+  border-color: rgba(226, 176, 78, 0.62);
+}
+.lt-op.banned {
+  opacity: 0.5;
+}
+.lt-op-face {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: 3px;
+  overflow: hidden;
+  background: #0f1216;
+  display: grid;
+  place-items: center;
+}
+.lt-op-face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.lt-op-letter {
+  font-size: 10px;
+  color: var(--ia-text-3);
+}
+.lt-badge {
+  font-style: normal;
+  font-size: 9.5px;
+  padding: 0 3px;
+  border-radius: 3px;
+}
+.lt-badge.req {
+  background: rgba(226, 176, 78, 0.2);
+  color: #f0c975;
+}
+.lt-badge.ban {
+  background: rgba(214, 106, 94, 0.22);
+  color: #e4978e;
+}
+.lt-ceil-tag {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(226, 176, 78, 0.1);
+  border: 1px solid rgba(226, 176, 78, 0.3);
+  color: #dfc384;
+  font-size: 11px;
+}
+.lt-notes-preview {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.2);
+  color: var(--ia-text-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+/* ── 编辑器 ── */
+.lt-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lt-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 8px;
+  background: var(--ia-bg-1);
+}
+.lt-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.lt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lt-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ia-text-2);
+}
+.lt-count {
+  font-size: 11px;
+  color: var(--ia-text-3);
+  font-variant-numeric: tabular-nums;
+}
+.lt-input,
+.lt-textarea {
+  padding: 5px 8px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-bg);
+  color: var(--ia-text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.lt-input.sm {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+.lt-input:focus,
+.lt-textarea:focus {
+  border-color: var(--ia-accent-dim);
+}
+.lt-textarea {
+  resize: vertical;
+  min-height: 68px;
+  line-height: 1.5;
+}
+.lt-seg {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 6px;
+  background: var(--ia-bg);
+  border: 1px solid var(--ia-line-2);
+}
+.lt-seg-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ia-text-3);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lt-seg-btn.on {
+  background: rgba(159, 180, 204, 0.2);
+  color: var(--ia-text);
+}
+.lt-sec-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.lt-mini-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 5px;
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.lt-mini-btn:hover {
+  border-color: var(--ia-line-3);
+  color: var(--ia-text);
+}
+.lt-mini-btn.on {
+  border-color: var(--ia-accent-dim);
+  background: rgba(159, 180, 204, 0.18);
+  color: var(--ia-text);
+}
+.lt-bond-section {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+.lt-sub-k {
+  flex: none;
+  width: 28px;
+  padding-top: 3px;
+  font-size: 11px;
+  color: var(--ia-text-3);
+}
+.lt-chip-wrap {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.lt-bchip {
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ia-text-3);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.lt-bchip.sm {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+.lt-bchip:hover {
+  border-color: var(--ia-line-3);
+  color: var(--ia-text-2);
+}
+.lt-bchip.on {
+  border-color: var(--ia-accent-dim);
+  background: rgba(159, 180, 204, 0.18);
+  color: var(--ia-text);
+}
+.lt-bchip.banned {
+  border-style: dashed;
+}
+.lt-subcard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-bg);
+}
+.lt-subcard.active {
+  border-color: var(--ia-accent-dim);
+}
+.lt-subcard-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ia-text-2);
+}
+.lt-sub-title {
+  font-weight: 600;
+}
+.lt-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ia-text-3);
+}
+.lt-stepper button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 4px;
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font: inherit;
+  cursor: pointer;
+}
+.lt-stepper button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.lt-stepper b {
+  min-width: 12px;
+  text-align: center;
+  color: var(--ia-text);
+}
+.lt-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ia-text-2);
+  cursor: pointer;
+}
+.lt-del-inline {
+  border: 0;
+  background: transparent;
+  color: #c4897a;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.lt-del-inline:hover {
+  color: #e4978e;
+}
+.lt-picked-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.lt-edit-op {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 4px 0 3px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 5px;
+  background: var(--ia-raise);
+  color: var(--ia-text);
+  font-size: 11.5px;
+}
+.lt-flag {
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ia-text-3);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+.lt-flag.on {
+  border-color: rgba(226, 176, 78, 0.6);
+  background: rgba(226, 176, 78, 0.2);
+  color: #f4cc74;
+}
+.lt-flag.elite.on {
+  border-color: rgba(226, 176, 78, 0.75);
+  background: rgba(226, 176, 78, 0.28);
+  color: #ffe093;
+}
+.lt-op-x {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ia-text-3);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.lt-op-x:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ia-text);
+}
+.lt-muted {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ia-text-3);
+}
+.lt-band-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-bg);
+}
+.lt-band-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 4px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+.lt-band-opt {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 5px;
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.lt-band-opt.on {
+  border-color: var(--ia-accent-dim);
+  background: rgba(159, 180, 204, 0.2);
+  color: var(--ia-text);
+}
+.lt-band-opt-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lt-pool-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ia-line);
+}
+.lt-pool-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.lt-target-tag {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(159, 180, 204, 0.14);
+  color: var(--ia-text-2);
+  font-size: 11px;
+}
+.lt-pool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(54px, 1fr));
+  gap: 5px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.lt-pool-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 3px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-bg);
+  color: var(--ia-text-2);
+  font: inherit;
+  cursor: pointer;
+}
+.lt-pool-tile:hover {
+  border-color: var(--ia-line-3);
+  color: var(--ia-text);
+}
+.lt-pool-tile.picked {
+  border-color: var(--ia-accent);
+  background: rgba(159, 180, 204, 0.18);
+  color: var(--ia-text);
+}
+.lt-pool-tile.banned {
+  opacity: 0.48;
+}
+.lt-pool-face {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #0f1216;
+  display: grid;
+  place-items: center;
+}
+.lt-pool-face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.lt-pool-tier {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  padding: 0 2px;
+  border-radius: 2px;
+  background: rgba(8, 9, 11, 0.84);
+  color: #ebd08f;
+  font-size: 8.5px;
+  line-height: 1.2;
+}
+.lt-pool-name {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-size: 10px;
+}
+.lt-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+</style>
