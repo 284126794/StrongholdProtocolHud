@@ -21,7 +21,7 @@ import type {
 } from "@kit/dataTypes";
 import type { RichTextData } from "../types";
 import RichText from "@kit/components/RichText.vue";
-import { BONUS_TIERS, bonusTierOf, filterChessRows, groupChess, parseGarrisonDesc, stateText, statusText, tierText, type ChessCharRow } from "../chessDex";
+import { BONUS_TIERS, bonusTierOf, filterChessRows, groupChess, isChessRowBanned, parseGarrisonDesc, stateText, statusText, tierText, type ChessCharRow } from "../chessDex";
 import {
   attackIntervalSeconds,
   clampSkillLevelIndex,
@@ -62,6 +62,10 @@ const props = defineProps<{
   noCore?: boolean;
   /** 每个干员的额外加成档位（`config.chessBonus`；缺省 = 3 精二60级） */
   bonusMap?: Record<string, number> | null;
+  /** 本局被禁干员 charId 集合（ADR-0245；空或 null = 未读到禁用信息） */
+  bannedCharIds?: ReadonlySet<string> | null;
+  /** 是否在列表 / 网格中隐藏本局被禁干员（外壳筛选栏切换） */
+  hideBanned?: boolean;
 }>();
 
 const emit = defineEmits<{ "bonus-change": [charId: string, tier: number] }>();
@@ -86,6 +90,13 @@ const skillFailed = ref<Set<string>>(new Set());
 const skillIdx = ref(0);
 
 const rows = computed(() => groupChess(props.chesses?.charChesses ?? []));
+/** 当前生效的本局被禁干员集合（空集与 null 等价于未识别，不标记不拦截） */
+const bannedSet = computed(() =>
+  props.bannedCharIds && props.bannedCharIds.size > 0 ? props.bannedCharIds : null,
+);
+function isBanned(row: ChessCharRow): boolean {
+  return isChessRowBanned(row, bannedSet.value);
+}
 /** 外壳模式下等阶 / 盟约筛选由外壳持有（ADR-0092）；组件自己那套只在非外壳模式用 */
 const activeTier = computed(() => (props.shell ? props.tier ?? 0 : tierFilter.value));
 const filtered = computed(() =>
@@ -94,6 +105,8 @@ const filtered = computed(() =>
     cores: props.shell ? props.cores ?? [] : [],
     adds: props.shell ? props.adds ?? [] : [],
     noCore: props.shell ? Boolean(props.noCore) : false,
+    hideBanned: props.shell ? Boolean(props.hideBanned) : false,
+    bannedCharIds: bannedSet.value,
   }),
 );
 /** 空态：外壳模式下筛掉了就是「没有符合的干员」，没读到数据才说数据；
@@ -101,6 +114,7 @@ const filtered = computed(() =>
 const emptyText = computed(() => {
   if (!rows.value.length) return "还没读到棋子数据";
   if (!props.shell) return tierFilter.value ? "这一档没有棋子" : "没有符合的干员";
+  if (props.hideBanned && bannedSet.value?.size) return "没有本局可用的干员";
   const conds =
     (props.cores?.length ?? 0) + (props.adds?.length ?? 0) + (props.noCore ? 1 : 0) + (activeTier.value ? 1 : 0);
   return conds > 1 ? "没有同时符合的干员" : "没有符合的干员";
@@ -331,8 +345,16 @@ function onSkillError(iconId: string) {
   skillFailed.value = next;
 }
 
+// 打开中的干员在新对局禁用列表到达后被禁时自动收起详情（ADR-0245）
+watch(bannedSet, (set) => {
+  if (sel.value && set?.has(sel.value.charId)) {
+    sel.value = null;
+  }
+});
+
 function open(row: ChessCharRow, event: MouseEvent) {
   event.stopPropagation();
+  if (isBanned(row)) return;
   sel.value = row;
   tier.value = row.tiers[0];
   state.value = row.pieces.some((p) => !p.isGolden) ? "initial" : "elite";
@@ -386,16 +408,31 @@ watch(tier, (t) => {
 
     <!-- 列表视图（ADR-0092）：一行一名干员，比网格更适合扫名字 / 查盟约 -->
     <div v-if="shell && view === 'list' && filtered.length" class="row-list">
-      <button v-for="row in filtered" :key="row.charId" class="row-item" @click="open(row, $event)">
-        <img
-          v-if="!failed.has(row.charId)"
-          class="ri-face"
-          :src="`/avatar/${row.charId}.png`"
-          alt=""
-          loading="lazy"
-          @error="onImgError(row.charId)"
-        />
-        <span v-else class="ri-face letter">{{ row.charName.slice(0, 2) }}</span>
+      <button
+        v-for="row in filtered"
+        :key="row.charId"
+        class="row-item"
+        :class="{ banned: isBanned(row) }"
+        :disabled="isBanned(row)"
+        :aria-disabled="isBanned(row) || undefined"
+        :title="isBanned(row) ? `${row.charName} · 本局禁用` : undefined"
+        @click="open(row, $event)"
+      >
+        <span class="ri-face-wrap">
+          <img
+            v-if="!failed.has(row.charId)"
+            class="ri-face"
+            :src="`/avatar/${row.charId}.png`"
+            alt=""
+            loading="lazy"
+            @error="onImgError(row.charId)"
+          />
+          <span v-else class="ri-face letter">{{ row.charName.slice(0, 2) }}</span>
+          <svg v-if="isBanned(row)" class="ri-ban-x" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M7 7L25 25M25 7L7 25" class="ban-x-bg" />
+            <path d="M7 7L25 25M25 7L7 25" class="ban-x-fg" />
+          </svg>
+        </span>
         <span class="ri-main">
           <span class="ri-name">{{ row.charName }}</span>
           <span class="ri-meta">
@@ -404,8 +441,9 @@ watch(tier, (t) => {
           </span>
         </span>
         <span class="ri-end">
+          <span v-if="isBanned(row)" class="ri-ban">禁</span>
           <span v-if="row.pieces.every((p) => p.isHidden)" class="ri-tag">非售</span>
-          <span class="ri-chev">›</span>
+          <span v-if="!isBanned(row)" class="ri-chev">›</span>
         </span>
       </button>
     </div>
@@ -415,8 +453,10 @@ watch(tier, (t) => {
         v-for="row in filtered"
         :key="row.charId"
         class="chess-tile"
-        :class="{ off: row.pieces.every((p) => p.isHidden) }"
-        :title="`${row.charName} · ${row.tiers.map(tierText).join(' / ')}`"
+        :class="{ off: row.pieces.every((p) => p.isHidden), banned: isBanned(row) }"
+        :disabled="isBanned(row)"
+        :aria-disabled="isBanned(row) || undefined"
+        :title="`${row.charName} · ${row.tiers.map(tierText).join(' / ')}${isBanned(row) ? ' · 本局禁用' : ''}`"
         @click="open(row, $event)"
       >
         <img
@@ -428,9 +468,16 @@ watch(tier, (t) => {
           @error="onImgError(row.charId)"
         />
         <span v-else class="face letter">{{ row.charName.slice(0, 2) }}</span>
+        <span v-if="isBanned(row)" class="ban-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" fill="none">
+            <path d="M9 9L31 31M31 9L9 31" class="ban-x-bg" />
+            <path d="M9 9L31 31M31 9L9 31" class="ban-x-fg" />
+          </svg>
+        </span>
         <span class="name">{{ row.charName }}</span>
         <span class="tier badge">{{ row.tiers.map(tierText).join("·") }}</span>
-        <span v-if="row.pieces.every((p) => p.isHidden)" class="off-tag">非售</span>
+        <span v-if="isBanned(row)" class="ban-tag">禁</span>
+        <span v-else-if="row.pieces.every((p) => p.isHidden)" class="off-tag">非售</span>
       </button>
     </div>
     <p v-else-if="expanded" class="empty">{{ emptyText }}</p>
@@ -673,6 +720,55 @@ watch(tier, (t) => {
 }
 .chess-tile.off {
   border-style: dashed;
+}
+.chess-tile.banned {
+  border-color: rgba(232, 93, 93, 0.42);
+  cursor: not-allowed;
+}
+.chess-tile.banned:hover {
+  border-color: rgba(232, 93, 93, 0.42);
+}
+.chess-tile.banned .face {
+  filter: grayscale(1) brightness(0.42);
+  opacity: 0.78;
+}
+.chess-tile.banned .name {
+  color: #8b919c;
+  text-decoration: line-through;
+}
+.ban-mark {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.ban-mark svg {
+  width: 58%;
+  height: 58%;
+}
+.ban-x-bg {
+  stroke: rgba(8, 10, 12, 0.78);
+  stroke-width: 5.5;
+  stroke-linecap: round;
+}
+.ban-x-fg {
+  stroke: rgba(239, 83, 80, 0.92);
+  stroke-width: 2.8;
+  stroke-linecap: round;
+}
+.ban-tag {
+  position: absolute;
+  left: 1px;
+  top: 1px;
+  z-index: 3;
+  padding: 0 3px;
+  background: rgba(128, 28, 28, 0.9);
+  color: #ffd5d5;
+  font-size: 8px;
+  font-weight: 600;
 }
 .face {
   width: 100%;
@@ -1095,6 +1191,44 @@ watch(tier, (t) => {
 .row-item:hover {
   background: #1e2228;
 }
+.row-item.banned {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+.row-item.banned:hover {
+  background: transparent;
+}
+.ri-face-wrap {
+  position: relative;
+  display: block;
+  width: 32px;
+  height: 32px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.row-item.banned .ri-face {
+  filter: grayscale(1) brightness(0.45);
+}
+.ri-ban-x {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.row-item.banned .ri-name {
+  color: #8b919c;
+  text-decoration: line-through;
+}
+.ri-ban {
+  padding: 1px 5px;
+  border: 1px solid rgba(232, 93, 93, 0.45);
+  border-radius: 3px;
+  background: rgba(154, 38, 38, 0.34);
+  color: #f3a6a6;
+  font-size: 9.5px;
+  font-weight: 600;
+}
 .ri-face {
   display: block;
   width: 32px;
@@ -1189,6 +1323,25 @@ watch(tier, (t) => {
 }
 .chess-dex.shell .chess-tile:hover {
   border-color: #343b44;
+}
+.chess-dex.shell .chess-tile.banned {
+  border-color: rgba(232, 93, 93, 0.42);
+}
+.chess-dex.shell .chess-tile.banned:hover {
+  border-color: rgba(232, 93, 93, 0.42);
+}
+.chess-dex.shell .ban-mark {
+  bottom: 18px;
+}
+.chess-dex.shell .ban-tag {
+  left: 4px;
+  top: 4px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(140, 30, 30, 0.88);
+  color: #ffd5d5;
+  font-size: 9.5px;
+  font-weight: 600;
 }
 .chess-dex.shell .face {
   position: absolute;

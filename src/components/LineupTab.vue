@@ -20,6 +20,8 @@ import {
   formatTriggeredCeiling,
   LINEUP_TIERS,
   type EvaluatedLineup,
+  type LineupCeilingCombine,
+  type LineupCeilingMatch,
   type LineupCeilingRule,
   type LineupMember,
   type LineupPreset,
@@ -128,9 +130,13 @@ function exclusionOf(ev: EvaluatedLineup): string {
 }
 
 function ceilingTriggerText(ev: EvaluatedLineup): string {
-  return ev.triggeredCeilings
+  const text = ev.triggeredCeilings
     .map((tc) => formatTriggeredCeiling(tc, { bondName: bondNameOf, charName: charNameOf }))
     .join("；");
+  if (ev.triggeredCeilings.length > 1 && ev.preset.ceilingCombine === "max") {
+    return `${text}（不叠加共 -${ev.totalDrop}档）`;
+  }
+  return text;
 }
 
 function isBondBanned(bondId: string): boolean {
@@ -149,11 +155,13 @@ const form = ref<LineupPreset>(createEmptyLineupPreset("draft"));
  *   - `{ kind: "main" }` → 阵容固定干员 `form.members`
  *   - `{ kind: "group", index }` → 第 `index` 个干员任选组
  *   - `{ kind: "ceiling", index }` → 第 `index` 条上限变化规则的 `charIds`
+ *   - `{ kind: "requireBanned" }` → 必禁干员 `form.requireBannedChars`
  */
 type OpPickTarget =
   | { kind: "main" }
   | { kind: "group"; index: number }
-  | { kind: "ceiling"; index: number };
+  | { kind: "ceiling"; index: number }
+  | { kind: "requireBanned" };
 
 const opTarget = ref<OpPickTarget>({ kind: "main" });
 const opQuery = ref("");
@@ -201,8 +209,29 @@ function setTier(t: LineupTier) {
 
 function toggleRequiredBond(bondId: string) {
   const idx = form.value.requiredBonds.indexOf(bondId);
-  if (idx >= 0) form.value.requiredBonds.splice(idx, 1);
-  else form.value.requiredBonds.push(bondId);
+  if (idx >= 0) {
+    form.value.requiredBonds.splice(idx, 1);
+  } else {
+    form.value.requiredBonds.push(bondId);
+    // 同一盟约不能既要求存在又要求被禁，自动移出必禁集
+    const banIdx = form.value.requireBannedBonds.indexOf(bondId);
+    if (banIdx >= 0) form.value.requireBannedBonds.splice(banIdx, 1);
+  }
+}
+
+function toggleRequireBannedBond(bondId: string) {
+  const idx = form.value.requireBannedBonds.indexOf(bondId);
+  if (idx >= 0) {
+    form.value.requireBannedBonds.splice(idx, 1);
+  } else {
+    form.value.requireBannedBonds.push(bondId);
+    const reqIdx = form.value.requiredBonds.indexOf(bondId);
+    if (reqIdx >= 0) form.value.requiredBonds.splice(reqIdx, 1);
+  }
+}
+
+function removeRequireBannedChar(charId: string) {
+  form.value.requireBannedChars = form.value.requireBannedChars.filter((id) => id !== charId);
 }
 
 // ── 盟约任选组 ──
@@ -277,10 +306,21 @@ function addCeilingRule() {
     id: `ceil_${Date.now().toString(36)}_${ceilSeq}`,
     bondIds: [],
     charIds: [],
+    match: "any",
     drop: 1,
     note: "",
   };
   form.value.ceilingRules.push(rule);
+}
+
+function setCeilingRuleMatch(index: number, match: LineupCeilingMatch) {
+  const r = form.value.ceilingRules[index];
+  if (!r) return;
+  r.match = match;
+}
+
+function setCeilingCombine(mode: LineupCeilingCombine) {
+  form.value.ceilingCombine = mode;
 }
 
 function removeCeilingRule(index: number) {
@@ -381,6 +421,9 @@ function isOpPickedInTarget(charId: string): boolean {
   if (t.kind === "group") {
     return form.value.memberGroups[t.index]?.members.some((m) => m.charId === charId) ?? false;
   }
+  if (t.kind === "requireBanned") {
+    return form.value.requireBannedChars.includes(charId);
+  }
   return form.value.ceilingRules[t.index]?.charIds.includes(charId) ?? false;
 }
 
@@ -401,6 +444,12 @@ function pickOperatorFromPool(charId: string) {
     g.need = Math.min(Math.max(1, g.members.length), Math.max(1, g.need));
     return;
   }
+  if (t.kind === "requireBanned") {
+    const idx = form.value.requireBannedChars.indexOf(charId);
+    if (idx >= 0) form.value.requireBannedChars.splice(idx, 1);
+    else form.value.requireBannedChars.push(charId);
+    return;
+  }
   const r = form.value.ceilingRules[t.index];
   if (!r) return;
   const idx = r.charIds.indexOf(charId);
@@ -412,15 +461,21 @@ const opTargetLabel = computed(() => {
   const t = opTarget.value;
   if (t.kind === "group") return `任选组 #${t.index + 1}`;
   if (t.kind === "ceiling") return `上限规则 #${t.index + 1}`;
+  if (t.kind === "requireBanned") return "必禁干员";
   return "阵容固定干员";
 });
 
 function buildNormalizedDraft(): LineupPreset {
   const raw = form.value;
   const finalName = autoLineupName(raw, bondNameOf);
+  const reqBonds = [...new Set(raw.requiredBonds)];
+  const reqSet = new Set(reqBonds);
   return {
     ...raw,
     name: finalName,
+    requiredBonds: reqBonds,
+    requireBannedBonds: [...new Set(raw.requireBannedBonds)].filter((id) => !reqSet.has(id)),
+    requireBannedChars: [...new Set(raw.requireBannedChars)],
     bondGroups: raw.bondGroups
       .filter((g) => g.bondIds.length > 0)
       .map((g) => ({
@@ -440,9 +495,11 @@ function buildNormalizedDraft(): LineupPreset {
         id: r.id,
         bondIds: [...new Set(r.bondIds)],
         charIds: [...new Set(r.charIds)],
+        match: r.match === "all" ? "all" : "any",
         drop: Math.min(4, Math.max(1, r.drop)),
         ...(r.note?.trim() ? { note: r.note.trim() } : {}),
       })),
+    ceilingCombine: raw.ceilingCombine === "max" ? "max" : "sum",
     bandIds: [...new Set(raw.bandIds)],
     notes: raw.notes.trim(),
   };
@@ -553,8 +610,16 @@ defineExpose({ submitSave });
             </template>
           </div>
 
-          <!-- 必需盟约与盟约任选组 -->
-          <div v-if="p.requiredBonds.length || p.bondGroups.length" class="lt-row">
+          <!-- 必需盟约、必禁条件与盟约任选组 -->
+          <div
+            v-if="
+              p.requiredBonds.length ||
+              p.requireBannedBonds.length ||
+              p.requireBannedChars.length ||
+              p.bondGroups.length
+            "
+            class="lt-row"
+          >
             <span class="lt-k">盟约</span>
             <div class="lt-tags">
               <span
@@ -572,6 +637,29 @@ defineExpose({ submitSave });
                   :transform="bondGlyphTransform(bid)"
                 />
                 {{ bondNameOf(bid) }}
+              </span>
+              <span
+                v-if="p.requireBannedBonds.length || p.requireBannedChars.length"
+                class="lt-bgroup req-ban"
+              >
+                <em class="ban">必禁</em>
+                <span
+                  v-for="bid in p.requireBannedBonds"
+                  :key="`rb-${bid}`"
+                  class="lt-bond req-ban"
+                  :class="{ unmet: banReady && !isBondBanned(bid) }"
+                  :title="bondTipOf(bid)"
+                >
+                  {{ bondNameOf(bid) }}
+                </span>
+                <span
+                  v-for="cid in p.requireBannedChars"
+                  :key="`rc-${cid}`"
+                  class="lt-bond req-ban"
+                  :class="{ unmet: banReady && !isCharBanned(cid) }"
+                >
+                  {{ charNameOf(cid) }}
+                </span>
               </span>
               <span
                 v-for="(bg, gi) in p.bondGroups"
@@ -670,16 +758,22 @@ defineExpose({ submitSave });
             <span class="lt-k">上限</span>
             <div class="lt-tags">
               <span
+                v-if="p.ceilingRules.length > 1 && p.ceilingCombine === 'max'"
+                class="lt-ceil-mode"
+              >
+                不叠加
+              </span>
+              <span
                 v-for="r in p.ceilingRules"
                 :key="r.id"
                 class="lt-ceil-tag"
               >
-                缺
+                {{ r.match === "all" && r.bondIds.length + r.charIds.length > 1 ? "同缺" : "任缺" }}
                 {{
                   [
                     ...r.bondIds.map(bondNameOf),
                     ...r.charIds.map(charNameOf),
-                  ].join(" / ")
+                  ].join(r.match === "all" ? " + " : " / ")
                 }}
                 → -{{ r.drop }}档<template v-if="r.note">（{{ r.note }}）</template>
               </span>
@@ -725,10 +819,10 @@ defineExpose({ submitSave });
         </div>
       </div>
 
-      <!-- 2. 盟约禁用条件 -->
+      <!-- 2. 盟约与必禁准入条件 -->
       <div class="lt-block">
         <div class="lt-sec-head">
-          <span class="lt-label">必需盟约（被禁即排除）</span>
+          <span class="lt-label">必需盟约（存在才可选）</span>
           <span class="lt-count">{{ form.requiredBonds.length }} 个</span>
           <span class="grow" />
           <button type="button" class="lt-mini-btn" @click="addBondGroup">+ 盟约任选组</button>
@@ -782,6 +876,84 @@ defineExpose({ submitSave });
           </div>
         </div>
 
+        <!-- 必禁条件（不存在才作为选项，ADR-0246 §3） -->
+        <div class="lt-subcard" :class="{ active: opTarget.kind === 'requireBanned' }">
+          <div class="lt-subcard-head">
+            <span class="lt-sub-title">必禁条件（不存在才可选）</span>
+            <span class="lt-count">
+              {{ form.requireBannedBonds.length }} 盟约 · {{ form.requireBannedChars.length }} 干员
+            </span>
+            <span class="grow" />
+            <button
+              type="button"
+              class="lt-mini-btn"
+              :class="{ on: opTarget.kind === 'requireBanned' }"
+              @click="
+                opTarget =
+                  opTarget.kind === 'requireBanned'
+                    ? { kind: 'main' }
+                    : { kind: 'requireBanned' }
+              "
+            >
+              {{ opTarget.kind === "requireBanned" ? "选人中" : "选必禁干员" }}
+            </button>
+          </div>
+          <div class="lt-bond-section">
+            <span class="lt-sub-k">核心</span>
+            <div class="lt-chip-wrap">
+              <button
+                v-for="b in coreBonds"
+                :key="`rbc-${b.bondId}`"
+                type="button"
+                class="lt-bchip sm"
+                :class="{
+                  'on-ban': form.requireBannedBonds.includes(b.bondId),
+                  banned: isBondBanned(b.bondId),
+                }"
+                :title="bondTipOf(b.bondId)"
+                @click="toggleRequireBannedBond(b.bondId)"
+              >
+                {{ b.name }}
+              </button>
+            </div>
+          </div>
+          <div class="lt-bond-section">
+            <span class="lt-sub-k">附加</span>
+            <div class="lt-chip-wrap">
+              <button
+                v-for="b in extraBonds"
+                :key="`rbe-${b.bondId}`"
+                type="button"
+                class="lt-bchip sm"
+                :class="{
+                  'on-ban': form.requireBannedBonds.includes(b.bondId),
+                  banned: isBondBanned(b.bondId),
+                }"
+                :title="bondTipOf(b.bondId)"
+                @click="toggleRequireBannedBond(b.bondId)"
+              >
+                {{ b.name }}
+              </button>
+            </div>
+          </div>
+          <div v-if="form.requireBannedChars.length" class="lt-picked-ops">
+            <span v-for="cid in form.requireBannedChars" :key="`rbop-${cid}`" class="lt-edit-op req-ban">
+              <span class="lt-op-face">
+                <img
+                  v-if="!badAvatars.has(cid)"
+                  :src="`/avatar/${cid}.png`"
+                  alt=""
+                  loading="lazy"
+                  @error="markAvatarBad(cid)"
+                />
+                <span v-else class="lt-op-letter">{{ charInitial(charNameOf(cid)) }}</span>
+              </span>
+              <span class="lt-op-name">{{ charNameOf(cid) }}</span>
+              <button type="button" class="lt-op-x" @click="removeRequireBannedChar(cid)">×</button>
+            </span>
+          </div>
+        </div>
+
         <!-- 盟约任选条件组 -->
         <div
           v-for="(bg, gi) in form.bondGroups"
@@ -821,12 +993,32 @@ defineExpose({ submitSave });
         </div>
       </div>
 
-      <!-- 3. 上限变化规则（降档不排除） -->
+      <!-- 3. 上限变化规则（降档不排除，ADR-0244 / ADR-0246） -->
       <div class="lt-block">
         <div class="lt-sec-head">
           <span class="lt-label">上限变化（缺席降档，不排除）</span>
           <span class="lt-count">{{ form.ceilingRules.length }} 条</span>
           <span class="grow" />
+          <div v-if="form.ceilingRules.length > 1" class="lt-seg sm">
+            <button
+              type="button"
+              class="lt-seg-btn sm"
+              :class="{ on: form.ceilingCombine !== 'max' }"
+              title="多条上限规则同时触发时累加降档"
+              @click="setCeilingCombine('sum')"
+            >
+              多条叠加
+            </button>
+            <button
+              type="button"
+              class="lt-seg-btn sm"
+              :class="{ on: form.ceilingCombine === 'max' }"
+              title="多条上限规则同时触发时仅取最高单条降档"
+              @click="setCeilingCombine('max')"
+            >
+              多条不叠加
+            </button>
+          </div>
           <button type="button" class="lt-mini-btn" @click="addCeilingRule">+ 上限规则</button>
         </div>
 
@@ -838,8 +1030,28 @@ defineExpose({ submitSave });
         >
           <div class="lt-subcard-head">
             <span class="lt-sub-title">上限规则 #{{ ri + 1 }}</span>
+            <div class="lt-seg sm">
+              <button
+                type="button"
+                class="lt-seg-btn sm"
+                :class="{ on: rule.match !== 'all' }"
+                title="任一被禁即降一次（全部被禁也只降一次）"
+                @click="setCeilingRuleMatch(ri, 'any')"
+              >
+                任一（或）
+              </button>
+              <button
+                type="button"
+                class="lt-seg-btn sm"
+                :class="{ on: rule.match === 'all' }"
+                title="所选条件全部被禁时才降档"
+                @click="setCeilingRuleMatch(ri, 'all')"
+              >
+                全部（且）
+              </button>
+            </div>
             <span class="lt-stepper">
-              缺席降
+              降
               <button type="button" :disabled="rule.drop <= 1" @click="shiftCeilingDrop(ri, -1)">−</button>
               <b>{{ rule.drop }}</b>
               <button type="button" :disabled="rule.drop >= 4" @click="shiftCeilingDrop(ri, 1)">+</button>
@@ -1410,6 +1622,30 @@ defineExpose({ submitSave });
   opacity: 0.48;
   text-decoration: line-through;
 }
+.lt-bgroup.req-ban {
+  border-color: rgba(232, 93, 93, 0.42);
+}
+.lt-bgroup em.ban {
+  color: #f3a6a6;
+}
+.lt-bond.req-ban {
+  border-color: rgba(232, 93, 93, 0.35);
+  background: rgba(154, 38, 38, 0.16);
+  color: #f3b5b5;
+}
+.lt-bond.req-ban.unmet {
+  border-color: rgba(232, 93, 93, 0.72);
+  background: rgba(180, 46, 46, 0.28);
+  color: #ffd5d5;
+}
+.lt-ceil-mode {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(159, 180, 204, 0.14);
+  border: 1px solid var(--ia-accent-dim);
+  color: var(--ia-text-2);
+  font-size: 10.5px;
+}
 .lt-bgroup,
 .lt-mgroup {
   display: inline-flex;
@@ -1595,6 +1831,15 @@ defineExpose({ submitSave });
   background: rgba(159, 180, 204, 0.2);
   color: var(--ia-text);
 }
+.lt-seg.sm {
+  padding: 1px;
+}
+.lt-seg-btn.sm {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  font-weight: 500;
+}
 .lt-sec-head {
   display: flex;
   flex-wrap: wrap;
@@ -1666,6 +1911,14 @@ defineExpose({ submitSave });
   border-color: var(--ia-accent-dim);
   background: rgba(159, 180, 204, 0.18);
   color: var(--ia-text);
+}
+.lt-bchip.on-ban {
+  border-color: rgba(232, 93, 93, 0.65);
+  background: rgba(164, 42, 42, 0.26);
+  color: #ffd5d5;
+}
+.lt-edit-op.req-ban {
+  border-color: rgba(232, 93, 93, 0.55);
 }
 .lt-bchip.banned {
   border-style: dashed;

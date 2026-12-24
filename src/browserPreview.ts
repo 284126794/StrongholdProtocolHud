@@ -1,8 +1,10 @@
 import type { HudState, ObsStatus, RouteOverlayState, SelfCheck } from "./api";
+import { groupChess, isChessRowBannedByBonds } from "./chessDex";
 import type { HudRun } from "./hudModel";
 import { normalizeLineupPresets, type LineupPreset } from "./lineupModel";
-import type { LiveRounds, NetState } from "./liveRounds";
+import type { LiveRounds, NetBannedUnit, NetState } from "./liveRounds";
 import type { Config } from "./types";
+import type { ChessesFile } from "@kit/dataTypes";
 
 /**
  * 纯浏览器预览（没有 Tauri internals 且非 OBS 浏览器源时）。
@@ -38,6 +40,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     name: "叙谢双核",
     tier: "T0",
     requiredBonds: ["siracusaShip"],
+    requireBannedBonds: [],
+    requireBannedChars: [],
     bondGroups: [],
     members: [
       { charId: "char_1038_whitw2", required: true, elite: true },
@@ -53,10 +57,12 @@ const DEMO_LINEUPS: LineupPreset[] = [
         id: "ceil_kjerag",
         bondIds: ["kjeragShip"],
         charIds: ["char_1045_svash2"],
+        match: "any",
         drop: 1,
         note: "无谢拉格转纯叙拉古，高阶抓铃兰与贝洛内补输出",
       },
     ],
+    ceilingCombine: "sum",
     bandIds: ["band_siracusa", "band_gain"],
     notes:
       "1-4 回合抓伺夜、忍冬、复奏叠叙拉古层数稳血。\n5 回合升本找斥罪与贝洛内，后期追荒芜拉普兰德精锐；若谢拉格被禁则放弃谢拉格挂件转 6 叙拉古。",
@@ -66,6 +72,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     name: "炎·突袭速攻",
     tier: "T1",
     requiredBonds: ["yanShip"],
+    requireBannedBonds: ["kazimierzShip"],
+    requireBannedChars: [],
     bondGroups: [{ need: 1, bondIds: ["raidShip", "preciShip"] }],
     members: [
       { charId: "char_1040_blaze2", required: true, elite: true },
@@ -81,6 +89,7 @@ const DEMO_LINEUPS: LineupPreset[] = [
       },
     ],
     ceilingRules: [],
+    ceilingCombine: "sum",
     bandIds: ["band_yan", "band_yan2"],
     notes:
       "前期留炎低阶棋子尽快开 3 炎叠层，中期补余与老鲤稳住经济，高阶追烛煌与黍精锐成型。",
@@ -90,6 +99,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     name: "阿戈尔深海稳血",
     tier: "T2",
     requiredBonds: ["egirShip"],
+    requireBannedBonds: [],
+    requireBannedChars: [],
     bondGroups: [],
     members: [
       { charId: "char_1012_skadi2", required: true, elite: true },
@@ -99,6 +110,7 @@ const DEMO_LINEUPS: LineupPreset[] = [
     ],
     memberGroups: [],
     ceilingRules: [],
+    ceilingCombine: "sum",
     bandIds: ["band_egir", "band_clementia"],
     notes:
       "前中期优先歌蕾蒂娅 + 幽灵鲨稳住正面阻挡，后期补乌尔比安与浊心斯卡蒂拉高承伤与爆发上限。",
@@ -108,6 +120,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     name: "维多利亚速推",
     tier: "T0",
     requiredBonds: ["victoriaShip"],
+    requireBannedBonds: [],
+    requireBannedChars: [],
     bondGroups: [],
     members: [
       { charId: "char_1019_siege2", required: true, elite: true },
@@ -117,6 +131,7 @@ const DEMO_LINEUPS: LineupPreset[] = [
     ],
     memberGroups: [],
     ceilingRules: [],
+    ceilingCombine: "sum",
     bandIds: ["band_victoria"],
     notes: "维多利亚开局快速滚雪球，中后期补维娜与酒神成型。",
   },
@@ -245,9 +260,56 @@ function broadcast(event: string, payload: unknown): void {
   }
 }
 
-function demoNetState(): NetState {
+let cachedDemoBannedUnits: NetBannedUnit[] | null = null;
+let pendingDemoBannedUnits: Promise<NetBannedUnit[]> | null = null;
+
+async function resolveDemoBannedUnits(): Promise<NetBannedUnit[]> {
+  if (cachedDemoBannedUnits) return cachedDemoBannedUnits;
+  if (!pendingDemoBannedUnits) {
+    pendingDemoBannedUnits = (async () => {
+      const fallback: NetBannedUnit[] = [
+        { bondId: "kjeragShip", chessIdentifiers: [9001] },
+        { bondId: "victoriaShip", chessIdentifiers: [9002] },
+      ];
+      try {
+        const res = await fetch("/data/autochess_chesses.json");
+        if (!res.ok) return fallback;
+        const file = (await res.json()) as ChessesFile;
+        const rows = groupChess(file.charChesses ?? []);
+        const bannedSet = new Set<string>(DEMO_BANNED_BONDS);
+        const byBond = new Map<string, number[]>();
+        for (const bid of DEMO_BANNED_BONDS) byBond.set(bid, []);
+        for (const row of rows) {
+          if (!isChessRowBannedByBonds(row, bannedSet)) continue;
+          const bondId =
+            row.pieces[0]?.bondIds.find((b) => bannedSet.has(b)) ?? DEMO_BANNED_BONDS[0];
+          const bucket = byBond.get(bondId) ?? [];
+          for (const p of row.pieces) {
+            if (typeof p.identifier === "number") bucket.push(p.identifier);
+          }
+          byBond.set(bondId, bucket);
+        }
+        const out: NetBannedUnit[] = [];
+        for (const [bondId, idents] of byBond) {
+          const uniq = [...new Set(idents)];
+          if (bondId === "kjeragShip" && !uniq.includes(9001)) uniq.push(9001);
+          if (bondId === "victoriaShip" && !uniq.includes(9002)) uniq.push(9002);
+          out.push({ bondId, chessIdentifiers: uniq });
+        }
+        cachedDemoBannedUnits = out;
+        return out;
+      } catch {
+        return fallback;
+      }
+    })();
+  }
+  return pendingDemoBannedUnits;
+}
+
+async function demoNetState(): Promise<NetState> {
   const custom = (window as unknown as { __SPH_PREVIEW_NET__?: NetState }).__SPH_PREVIEW_NET__;
   if (custom) return custom;
+  const bannedUnits = await resolveDemoBannedUnits();
   const nowSec = Math.floor(Date.now() / 1000);
   return {
     running: true,
@@ -267,11 +329,7 @@ function demoNetState(): NetState {
           uid: "100001",
           bandId: "band_siracusa",
           nick: "预览博士",
-          bannedUnits: [
-            // 与预览转换脚本的棋子编号约定一致时可解析对应干员；其余走盟约级筛选
-            { bondId: "kjeragShip", chessIdentifiers: [9001] },
-            { bondId: "victoriaShip", chessIdentifiers: [9002] },
-          ],
+          bannedUnits,
           diy: [],
         },
       ],
@@ -493,7 +551,7 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
     case "net_state":
     case "net_start":
     case "net_stop":
-      return demoNetState() as T;
+      return (await demoNetState()) as T;
     case "self_check":
       return PREVIEW_SELF_CHECK as T;
     case "obs_status":

@@ -159,7 +159,7 @@ import EnemySheet from "./EnemySheet.vue";
 // 棋子图鉴（ADR-0089）：参考 actool 的「棋子」页，按干员一格、点开看这一枚的模式内数据。
 // `groupChess` 是纯内核：外壳用它算「N 名干员」这个计数，与网格里的分组合计同源。
 import ChessDex from "./ChessDex.vue";
-import { filterChessRows, groupChess } from "../chessDex";
+import { filterChessRows, groupChess, resolveBannedChessCharIds } from "../chessDex";
 import { bondEffectText, bondGroupOf, bondsInDisplayOrder } from "@kit/bondModel";
 // 结算称号表（18 个 = 6 维度 × 3 档，ADR-0192）：内存只给 `comment_icon_1_0`，中文名在这里翻。
 import { titleById, titleByPic, titleTypeLabel } from "../titleCatalog";
@@ -1237,6 +1237,8 @@ const chessRows = computed(() => groupChess(chessFile.value?.charChesses ?? []))
 const chessCore = ref<string[]>([]);
 const chessAdd = ref<string[]>([]);
 const chessNoCore = ref(false);
+/** 棋子图鉴：隐藏本局已被禁用的干员（仅在检测到 ban 位时显示切换开关，ADR-0245） */
+const chessHideBanned = ref(false);
 /** 展开着的是哪一组 chips（同时只展一组；`null` = 都收着） */
 const chessOpenGroup = ref<"tier" | "core" | "add" | null>(null);
 /** 附加组里不参与筛选的盟约（绝技：0 名干员） */
@@ -1255,16 +1257,57 @@ const chessAddOptions = computed<BondOption[]>(() =>
     .filter((b) => bondGroupOf(b) !== "core" && !CHESS_ADD_SKIP.has(b.bondId))
     .map((b) => ({ id: b.bondId, name: b.name })),
 );
-const chessFilter = computed(() => ({
+/** 本局在棋子图鉴中被禁用的干员集合（服务端个人禁人表优先，未就绪时退回禁用盟约规则推导） */
+const chessBannedCharIds = computed<Set<string>>(() =>
+  resolveBannedChessCharIds(chessRows.value, {
+    bannedBonds: liveBans.value,
+    bannedCharIds: liveBannedCharIds.value,
+  }),
+);
+const chessBanReady = computed(() => chessBannedCharIds.value.size > 0);
+const chessBaseFilter = computed(() => ({
   tier: chessTier.value,
   cores: chessCore.value,
   adds: chessAdd.value,
   noCore: chessNoCore.value,
 }));
+/** 等阶 / 盟约筛选结果（未隐藏被禁前），用于统计当前筛选范围内的可用 / 禁用数 */
+const chessMatched = computed(() => filterChessRows(chessRows.value, chessBaseFilter.value));
+const chessMatchedBannedCount = computed(() => {
+  const banned = chessBannedCharIds.value;
+  if (!banned.size) return 0;
+  let n = 0;
+  for (const r of chessMatched.value) {
+    if (banned.has(r.charId)) n += 1;
+  }
+  return n;
+});
+const chessFilter = computed(() => ({
+  ...chessBaseFilter.value,
+  hideBanned: chessHideBanned.value && chessBanReady.value,
+  bannedCharIds: chessBanReady.value ? chessBannedCharIds.value : null,
+}));
 const chessFiltered = computed(() => filterChessRows(chessRows.value, chessFilter.value));
 const chessHasFilter = computed(
-  () => chessTier.value !== 0 || chessCore.value.length > 0 || chessAdd.value.length > 0 || chessNoCore.value,
+  () =>
+    chessTier.value !== 0 ||
+    chessCore.value.length > 0 ||
+    chessAdd.value.length > 0 ||
+    chessNoCore.value ||
+    (chessHideBanned.value && chessBanReady.value),
 );
+const chessSubText = computed(() => {
+  if (chessBanReady.value) {
+    if (chessHideBanned.value) {
+      return chessMatchedBannedCount.value > 0
+        ? `已隐藏禁用 ${chessMatchedBannedCount.value}`
+        : `共 ${chessRows.value.length}`;
+    }
+    const usable = Math.max(0, chessMatched.value.length - chessMatchedBannedCount.value);
+    return `可用 ${usable} · 禁用 ${chessMatchedBannedCount.value}`;
+  }
+  return chessHasFilter.value ? `共 ${chessRows.value.length}` : (chessFile.value?.seasonName ?? "");
+});
 function togglePick(list: string[], id: string): string[] {
   return list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
 }
@@ -1297,6 +1340,7 @@ function clearChessFilter() {
   chessCore.value = [];
   chessAdd.value = [];
   chessNoCore.value = false;
+  chessHideBanned.value = false;
   chessOpenGroup.value = null;
 }
 
@@ -5360,9 +5404,23 @@ const liveBannedCharIds = computed<Set<string> | null>(() =>
   ),
 );
 
+/**
+ * 阵容推荐 / 阵容编辑使用的本局禁用干员集合（ADR-0246）：
+ * 与棋子图鉴共用 `chessBannedCharIds`（服务端个人禁人表 ∪ 禁用盟约规则推导），
+ * 使选策略 / Ban 选阶段仅读到 10 条禁用盟约时即可立即识别盟约对应被禁干员（如灵巧+聚合→华法琳）。
+ */
+const lineupBannedCharIds = computed<Set<string> | null>(() => {
+  if (chessBannedCharIds.value.size > 0) return chessBannedCharIds.value;
+  if (liveBannedCharIds.value !== null) return liveBannedCharIds.value;
+  if (liveBans.value.length > 0 && chessRows.value.length > 0) {
+    return chessBannedCharIds.value;
+  }
+  return null;
+});
+
 const lineupBanCtx = computed<LineupBanContext>(() => ({
   bannedBonds: liveBans.value,
-  bannedCharIds: liveBannedCharIds.value,
+  bannedCharIds: lineupBannedCharIds.value,
 }));
 
 const lineupBanReady = computed(() => isLineupBanReady(lineupBanCtx.value));
@@ -5530,13 +5588,13 @@ function lineupCharTipOf(charId: string, required?: boolean, elite?: boolean): s
   if (info?.tier) parts.push(`${ROMAN_TIER[info.tier] ?? info.tier} 阶`);
   if (elite) parts.push("目标精锐");
   if (required) parts.push("必要干员");
-  if (liveBannedCharIds.value?.has(charId)) parts.push("本局禁用");
+  if (lineupBannedCharIds.value?.has(charId)) parts.push("本局禁用");
   const head = parts.join(" · ");
   return info?.bonds.length ? `${head}\n${info.bonds.join("、")}` : head;
 }
 
 function isLiveCharBanned(charId: string): boolean {
-  return Boolean(lineupBanReady.value && liveBannedCharIds.value?.has(charId));
+  return Boolean(lineupBanReady.value && lineupBannedCharIds.value?.has(charId));
 }
 
 const bandByIdMap = computed(
@@ -5580,15 +5638,32 @@ const activeLineupBonds = computed(() => {
   });
 });
 
+const activeLineupRequireBannedBonds = computed(() => {
+  const cur = activeLineup.value;
+  if (!cur) return [];
+  return (cur.preset.requireBannedBonds ?? []).map((id) => {
+    const b = bondById.value.get(id);
+    return {
+      id,
+      name: b?.name ?? id,
+      iconId: b?.iconId ?? "",
+    };
+  });
+});
+
 const activeLineupCeilings = computed(() => {
   const cur = activeLineup.value;
   if (!cur || !cur.triggeredCeilings.length) return [];
-  return cur.triggeredCeilings.map((tc) =>
+  const lines = cur.triggeredCeilings.map((tc) =>
     formatTriggeredCeiling(tc, {
       bondName: lineupBondNameOf,
       charName: lineupCharNameOf,
     }),
   );
+  if (cur.triggeredCeilings.length > 1 && cur.preset.ceilingCombine === "max") {
+    lines.push(`不叠加 · 共 -${cur.totalDrop}档`);
+  }
+  return lines;
 });
 
 /**
@@ -5710,7 +5785,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 
       <template v-else-if="infoTab === 'chess'">
         <span class="ia-h1">{{ chessFiltered.length }} 名干员</span>
-        <span class="ia-sub">{{ chessHasFilter ? `共 ${chessRows.length}` : (chessFile?.seasonName ?? "") }}</span>
+        <span class="ia-sub">{{ chessSubText }}</span>
         <span class="grow" />
         <button v-if="chessHasFilter" class="ia-clear" title="清空筛选" @click="clearChessFilter">清空</button>
         <span class="ia-view">
@@ -6039,9 +6114,14 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 </div>
               </div>
 
-              <!-- 必需盟约与盟约任选组 -->
+              <!-- 必需盟约、必禁条件与盟约任选组 -->
               <div
-                v-if="activeLineupBonds.length || activeLineup.preset.bondGroups.length"
+                v-if="
+                  activeLineupBonds.length ||
+                  activeLineupRequireBannedBonds.length ||
+                  activeLineup.preset.requireBannedChars.length ||
+                  activeLineup.preset.bondGroups.length
+                "
                 class="lu-sec"
               >
                 <span class="lu-sub">盟约</span>
@@ -6060,6 +6140,28 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       :transform="bondGlyphTransform(b.id)"
                     />
                     <span>{{ b.name }}</span>
+                  </span>
+                  <span
+                    v-if="activeLineupRequireBannedBonds.length || activeLineup.preset.requireBannedChars.length"
+                    class="lu-mgroup req-ban"
+                  >
+                    <em class="lu-mg-h ban">必禁</em>
+                    <span
+                      v-for="b in activeLineupRequireBannedBonds"
+                      :key="`rb-${b.id}`"
+                      class="lu-bond req-ban"
+                      :title="bondTipOf(b.id, b.name, 'banned')"
+                    >
+                      <span>{{ b.name }}</span>
+                    </span>
+                    <span
+                      v-for="cid in activeLineup.preset.requireBannedChars"
+                      :key="`rc-${cid}`"
+                      class="lu-bond req-ban"
+                      :title="lineupCharTipOf(cid)"
+                    >
+                      <span>{{ lineupCharNameOf(cid) }}</span>
+                    </span>
                   </span>
                   <span
                     v-for="(bg, gi) in activeLineup.preset.bondGroups"
@@ -6395,6 +6497,20 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 <path d="M4.5 6.5 8 10 11.5 6.5" />
               </svg>
             </button>
+            <button
+              v-if="chessBanReady"
+              class="ia-pill ia-pill-ban"
+              :class="{ on: chessHideBanned }"
+              :aria-pressed="chessHideBanned"
+              :title="
+                chessHideBanned
+                  ? `已隐藏 ${chessMatchedBannedCount} 名本局禁用干员`
+                  : `本局禁用 ${chessMatchedBannedCount} 名干员`
+              "
+              @click="chessHideBanned = !chessHideBanned"
+            >
+              隐藏已禁<template v-if="chessMatchedBannedCount > 0"> · {{ chessMatchedBannedCount }}</template>
+            </button>
           </span>
 
           <!-- 展开的那一组：chips 换行铺开（不横滚）；组内多选 = **交集**（要同时具备）。
@@ -6419,7 +6535,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 v-for="o in chessCoreOptions"
                 :key="o.id"
                 class="ia-chip"
-                :class="{ on: chessCore.includes(o.id) }"
+                :class="{ on: chessCore.includes(o.id), banned: liveBans.includes(o.id) }"
+                :title="liveBans.includes(o.id) ? `${o.name} · 本局禁用` : undefined"
                 @click="pickChessCore(o.id)"
               >
                 {{ o.name }}
@@ -6438,7 +6555,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 v-for="o in chessAddOptions"
                 :key="o.id"
                 class="ia-chip"
-                :class="{ on: chessAdd.includes(o.id) }"
+                :class="{ on: chessAdd.includes(o.id), banned: liveBans.includes(o.id) }"
+                :title="liveBans.includes(o.id) ? `${o.name} · 本局禁用` : undefined"
                 @click="chessAdd = togglePick(chessAdd, o.id)"
               >
                 {{ o.name }}
@@ -6471,6 +6589,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
           :cores="chessCore"
           :adds="chessAdd"
           :no-core="chessNoCore"
+          :banned-char-ids="chessBanReady ? chessBannedCharIds : null"
+          :hide-banned="chessHideBanned"
           :bonus-map="config.chessBonus ?? {}"
           @bonus-change="setChessBonus"
         />
@@ -7605,7 +7725,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
           :evaluated="evaluatedLineups"
           :ban-ready="lineupBanReady"
           :banned-bonds="liveBans"
-          :banned-char-ids="liveBannedCharIds"
+          :banned-char-ids="lineupBannedCharIds"
           :bonds="bonds"
           :chesses="chessFile"
           :bands="bandsFile?.bands ?? []"
@@ -11373,6 +11493,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
    收起态只占这一行 40px；附加盟约 15 项摊开要 2~3 行，所以默认不摊（这条筛选条还是 sticky 的）。 */
 .ia-pills {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex: none;
@@ -11427,6 +11548,16 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   border-color: var(--ia-accent-dim);
   background: rgba(159, 180, 204, 0.12);
   color: var(--ia-text);
+}
+.ia-chipgroup .ia-chip.banned {
+  border-color: rgba(232, 93, 93, 0.32);
+  color: #7c7378;
+  text-decoration: line-through;
+}
+.ia-chipgroup .ia-chip.banned.on {
+  border-color: rgba(232, 93, 93, 0.65);
+  background: rgba(154, 38, 38, 0.18);
+  color: #e6b8b8;
 }
 .ia-clear {
   height: 24px;
@@ -12859,6 +12990,17 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 .lu-bond.banned {
   opacity: 0.45;
   text-decoration: line-through;
+}
+.lu-mgroup.req-ban {
+  border-color: rgba(232, 93, 93, 0.42);
+}
+.lu-mg-h.ban {
+  color: #f3a6a6;
+}
+.lu-bond.req-ban {
+  border-color: rgba(232, 93, 93, 0.35);
+  background: rgba(154, 38, 38, 0.16);
+  color: #f3b5b5;
 }
 .lu-op {
   display: inline-flex;

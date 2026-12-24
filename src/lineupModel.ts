@@ -45,10 +45,16 @@ export interface LineupBondGroup {
   bondIds: string[];
 }
 
+/** 单条上限降档规则内的条件匹配方式：any = 或（任一被禁即降一次），all = 且（全部被禁才降） */
+export type LineupCeilingMatch = "any" | "all";
+
+/** 多条上限规则同时触发时的降档合并方式：sum = 叠加（累加各条降档），max = 或/不叠加（仅取最高单条降档） */
+export type LineupCeilingCombine = "sum" | "max";
+
 /**
- * 上限变化规则（降档但不排除，ADR-0244 §2）：
- * 当该规则列出的任一盟约被禁，或（个人禁人表就绪时）任一干员被禁，
- * 阵容不被排除，但实时优先级梯度自动下调 `drop` 档（如 T0 -> T1）。
+ * 上限变化规则（降档但不排除，ADR-0244 §2 / ADR-0246 §4）：
+ *   · `match = "any"`（缺省，或）：列出的任一盟约或干员被禁即触发，全部被禁也只按本条 `drop` 降一次；
+ *   · `match = "all"`（且）：列出的全部盟约与干员同时被禁才触发，按本条 `drop` 降档。
  */
 export interface LineupCeilingRule {
   id: string;
@@ -56,7 +62,9 @@ export interface LineupCeilingRule {
   bondIds: string[];
   /** 该上限方案依赖的干员 charId */
   charIds: string[];
-  /** 缺失时下调的梯度档数（1..4，缺省 1） */
+  /** 规则内条件的组合方式（缺省 `"any"`） */
+  match?: LineupCeilingMatch;
+  /** 触发时下调的梯度档数（1..4，缺省 1） */
   drop: number;
   /** 可选变阵提示（触发降档时展示，如「无谢拉格转纯叙拉古」） */
   note?: string;
@@ -70,6 +78,10 @@ export interface LineupPreset {
   tier: LineupTier;
   /** 必需可用盟约（任一被禁即排除） */
   requiredBonds: string[];
+  /** 必需被禁盟约（任一未被禁即排除，如「莱塔尼亚存在且卡西米尔不存在」，ADR-0246 §3） */
+  requireBannedBonds: string[];
+  /** 必需被禁干员（任一未被禁即排除，ADR-0246 §3） */
+  requireBannedChars: string[];
   /** 盟约任选条件组（任一组可用数 < need 即排除） */
   bondGroups: LineupBondGroup[];
   /** 阵容干员需求（其中 `required = true` 的干员被禁即排除） */
@@ -78,6 +90,8 @@ export interface LineupPreset {
   memberGroups: LineupMemberGroup[];
   /** 上限变化规则（触发时降档，不排除） */
   ceilingRules: LineupCeilingRule[];
+  /** 多条上限规则同时触发时的合并方式：`"sum"` 叠加（缺省）或 `"max"` 取最高不叠加（ADR-0246 §4） */
+  ceilingCombine?: LineupCeilingCombine;
   /** 推荐开局策略 `bandId` 列表（可为空） */
   bandIds: string[];
   /** 运营思路自定义文本（多行纯文本，可为空） */
@@ -112,6 +126,10 @@ export interface EvaluatedLineup {
   excluded: boolean;
   /** 被禁用的必需盟约 id */
   blockedBonds: string[];
+  /** 要求被禁但本局未被禁（仍然存在）的盟约 id */
+  unbannedRequiredBanBonds: string[];
+  /** 要求被禁但本局未被禁（仍然存在）的干员 charId */
+  unbannedRequiredBanChars: string[];
   /** 未达标的盟约任选组下标 */
   blockedBondGroups: number[];
   /** 被禁用的必要干员 charId */
@@ -235,9 +253,12 @@ export function normalizeLineupCeilingRules(raw: unknown): LineupCeilingRule[] {
     if (!bondIds.length && !charIds.length) continue;
     seq += 1;
     const id = typeof o.id === "string" && o.id.trim() ? o.id.trim() : `ceil_${seq}`;
+    const match: LineupCeilingMatch = o.match === "all" ? "all" : "any";
     const drop = clampInt(o.drop, 1, MAX_CEILING_DROP, 1);
     const note = typeof o.note === "string" ? o.note.trim().slice(0, 120) : "";
-    out.push(note ? { id, bondIds, charIds, drop, note } : { id, bondIds, charIds, drop });
+    const rule: LineupCeilingRule = { id, bondIds, charIds, match, drop };
+    if (note) rule.note = note;
+    out.push(rule);
   }
   return out;
 }
@@ -249,10 +270,13 @@ export function createEmptyLineupPreset(id: string): LineupPreset {
     name: "",
     tier: DEFAULT_LINEUP_TIER,
     requiredBonds: [],
+    requireBannedBonds: [],
+    requireBannedChars: [],
     bondGroups: [],
     members: [],
     memberGroups: [],
     ceilingRules: [],
+    ceilingCombine: "sum",
     bandIds: [],
     notes: "",
   };
@@ -282,10 +306,15 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
   const name = typeof o.name === "string" ? o.name.trim().slice(0, MAX_NAME_LEN) : "";
   const tier = isLineupTier(o.tier) ? o.tier : DEFAULT_LINEUP_TIER;
   const requiredBonds = uniqueStrings(o.requiredBonds);
+  const reqSet = new Set(requiredBonds);
+  // 同一盟约不能同时出现在必需与必禁中：以必需优先，剔除冲突项
+  const requireBannedBonds = uniqueStrings(o.requireBannedBonds).filter((id) => !reqSet.has(id));
+  const requireBannedChars = uniqueStrings(o.requireBannedChars);
   const bondGroups = normalizeLineupBondGroups(o.bondGroups);
   const members = normalizeLineupMembers(o.members);
   const memberGroups = normalizeLineupMemberGroups(o.memberGroups);
   const ceilingRules = normalizeLineupCeilingRules(o.ceilingRules);
+  const ceilingCombine: LineupCeilingCombine = o.ceilingCombine === "max" ? "max" : "sum";
   const bandIds = uniqueStrings(o.bandIds);
   const notes =
     typeof o.notes === "string"
@@ -296,10 +325,13 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
     name: name || "未命名阵容",
     tier,
     requiredBonds,
+    requireBannedBonds,
+    requireBannedChars,
     bondGroups,
     members,
     memberGroups,
     ceilingRules,
+    ceilingCombine,
     bandIds,
     notes,
   };
@@ -383,6 +415,13 @@ export function evaluateLineup(
   const bannedChars = toCharSet(ctx.bannedCharIds);
 
   const blockedBonds = preset.requiredBonds.filter((id) => bannedBonds.has(id));
+  const unbannedRequiredBanBonds = (preset.requireBannedBonds ?? []).filter(
+    (id) => !bannedBonds.has(id),
+  );
+  const unbannedRequiredBanChars =
+    bannedChars !== null
+      ? (preset.requireBannedChars ?? []).filter((id) => !bannedChars.has(id))
+      : [];
   const blockedBondGroups: number[] = [];
   preset.bondGroups.forEach((g, idx) => {
     if (!g.bondIds.length) return;
@@ -413,6 +452,8 @@ export function evaluateLineup(
 
   const excluded =
     blockedBonds.length > 0 ||
+    unbannedRequiredBanBonds.length > 0 ||
+    unbannedRequiredBanChars.length > 0 ||
     blockedBondGroups.length > 0 ||
     blockedRequiredChars.length > 0 ||
     blockedMemberGroups.length > 0;
@@ -421,15 +462,29 @@ export function evaluateLineup(
   let totalDrop = 0;
   if (!excluded) {
     for (const rule of preset.ceilingRules) {
-      if (!rule.bondIds.length && !rule.charIds.length) continue;
+      const hasBonds = rule.bondIds.length > 0;
+      const hasChars = rule.charIds.length > 0;
+      if (!hasBonds && !hasChars) continue;
       const missingBonds = rule.bondIds.filter((id) => bannedBonds.has(id));
       const missingChars =
         bannedChars !== null ? rule.charIds.filter((id) => bannedChars.has(id)) : [];
-      if (missingBonds.length > 0 || missingChars.length > 0) {
+      const match: LineupCeilingMatch = rule.match === "all" ? "all" : "any";
+      const triggered =
+        match === "all"
+          ? (!hasBonds || missingBonds.length === rule.bondIds.length) &&
+            (!hasChars || (bannedChars !== null && missingChars.length === rule.charIds.length))
+          : missingBonds.length > 0 || missingChars.length > 0;
+      if (triggered) {
         const drop = clampInt(rule.drop, 1, MAX_CEILING_DROP, 1);
-        totalDrop += drop;
         triggeredCeilings.push({ rule, missingBonds, missingChars, drop });
       }
+    }
+    if (triggeredCeilings.length > 0) {
+      const combine: LineupCeilingCombine = preset.ceilingCombine === "max" ? "max" : "sum";
+      totalDrop =
+        combine === "max"
+          ? Math.max(...triggeredCeilings.map((tc) => tc.drop))
+          : triggeredCeilings.reduce((sum, tc) => sum + tc.drop, 0);
     }
   }
 
@@ -442,6 +497,8 @@ export function evaluateLineup(
     order,
     excluded,
     blockedBonds,
+    unbannedRequiredBanBonds,
+    unbannedRequiredBanChars,
     blockedBondGroups,
     blockedRequiredChars,
     blockedMemberGroups,
@@ -491,6 +548,12 @@ export function formatExclusionSummary(
   if (ev.blockedBonds.length) {
     parts.push(`禁盟约 ${ev.blockedBonds.map((id) => look.bondName(id) || id).join("、")}`);
   }
+  if (ev.unbannedRequiredBanBonds.length) {
+    parts.push(`未禁盟约 ${ev.unbannedRequiredBanBonds.map((id) => look.bondName(id) || id).join("、")}`);
+  }
+  if (ev.unbannedRequiredBanChars.length) {
+    parts.push(`未禁干员 ${ev.unbannedRequiredBanChars.map((id) => look.charName(id) || id).join("、")}`);
+  }
   if (ev.blockedBondGroups.length) {
     const labels = ev.blockedBondGroups.map((idx) => {
       const g = ev.preset.bondGroups[idx];
@@ -527,6 +590,9 @@ export function formatTriggeredCeiling(
     ...tc.missingBonds.map((id) => look.bondName(id) || id),
     ...tc.missingChars.map((id) => look.charName(id) || id),
   ];
-  const head = missing.length ? `缺 ${missing.join("、")}（-${tc.drop}档）` : `-${tc.drop}档`;
+  const isAllMulti = tc.rule.match === "all" && missing.length > 1;
+  const prefix = isAllMulti ? "同缺" : "缺";
+  const sep = isAllMulti ? "+" : "、";
+  const head = missing.length ? `${prefix} ${missing.join(sep)}（-${tc.drop}档）` : `-${tc.drop}档`;
   return tc.rule.note ? `${head} · ${tc.rule.note}` : head;
 }

@@ -225,6 +225,8 @@
 | [`adr/0242-enemy-scale-2026-12-23.md`](./adr/0242-enemy-scale-2026-12-23.md) | ADR-0242：12-23 更新后的终极模拟生命 / 攻击倍率与攻速、移速 | 2026-12-23 20:30 闪断更新后，用一局完整的多人·终极模拟（R1–R15，42 种敌人） |
 | [`adr/0243-debug-only-enemy-sampling.md`](./adr/0243-debug-only-enemy-sampling.md) | ADR-0243：敌人数值采样只在 debug 构建启用 | `enemy_stats_start` 只在启用 Cargo `debug_assertions` 的 debug 构建自动启动；release 构建不建采样线程、不读敌人属性、不写 `enemy-stats/*.jsonl`。debug 构建的采样口径、字段与对表脚本不变。 |
 | [`adr/0244-lineup-presets-and-ban-recommendations.md`](./adr/0244-lineup-presets-and-ban-recommendations.md) | ADR-0244：阵容预设编辑与按本局禁用自动推荐 | 信息窗右侧新增常驻标签页「阵容编辑」（`lineups`），支持从静态数据集组建并保存预设阵容（优先级梯度 `T0`~`T3`、必需盟约与盟约任选组、干员需求与必要干员/任选组、上限降档规则、推荐开局策略、运营思路文本）；桌面实况窗在「盟约」卡下方新增「阵容推荐」卡（`lineup`），按已识别… |
+| [`adr/0245-chess-dex-ban-block-and-hide.md`](./adr/0245-chess-dex-ban-block-and-hide.md) | ADR-0245：棋子图鉴按本局禁用干员打叉禁点与隐藏切换 | 信息窗「棋子图鉴」（`hud-chess` / `ChessDex`）接入当前对局禁用状态。检测到本局禁用信息后，所有本局被禁干员默认在网格与列表视图中**打叉置灰并禁止点击查看详情**，若详情页当前正打开着被禁干员则自动关闭；筛选条右侧同步出现「隐藏已禁」开关，开启后将本局被禁干员直接从视图中… |
+| [`adr/0246-lineup-ban-screen-conditions-and-ceiling-logic.md`](./adr/0246-lineup-ban-screen-conditions-and-ceiling-logic.md) | ADR-0246：Ban 选阶段干员禁用推导统一、阵容必禁条件与上限降档组合逻辑 | ① 将 `chessDex::resolveBannedChessCharIds` 升级为「服务端个人禁人表 ∪ 禁用盟约规则推导」的单调并集，并作为棋子图鉴、实况窗「阵容推荐」与信息窗「阵容编辑」三处的**唯一本局禁用干员口径**，使选策略 / Ban 选阶段仅读到 10 条禁用盟约时即可立即… |
 
 
 ## guides —— 操作手册

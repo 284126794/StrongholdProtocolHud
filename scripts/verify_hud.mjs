@@ -52,6 +52,8 @@ const obsFunKernel = await import(new URL("../src/obsFun.ts", import.meta.url).h
 const liveAppearanceKernel = await import(new URL("../src/liveAppearance.ts", import.meta.url).href);
 // 阵容预设与按本局禁用自动推荐纯内核（ADR-0244）
 const lineupModelKernel = await import(new URL("../src/lineupModel.ts", import.meta.url).href);
+// 棋子图鉴纯内核（ADR-0089 / ADR-0245）
+const chessDexKernel = await import(new URL("../src/chessDex.ts", import.meta.url).href);
 
 // ── 1. 窗口：实况窗 + 信息窗 + 覆盖层（ADR-0091）──
 const conf = JSON.parse(read("src-tauri", "tauri.conf.json"));
@@ -6919,6 +6921,341 @@ check(
       !/<select\b/.test(liveLineupBlock) &&
       !/点一下|点击|抓包 300|ADR-0244/.test(lineupTabTpl) &&
       !/点一下|点击|抓包 300|ADR-0244/.test(liveLineupBlock),
+  );
+}
+
+// ── 棋子图鉴按本局禁用干员打叉禁点与隐藏切换（ADR-0245）──
+{
+  const {
+    filterChessRows,
+    groupChess,
+    isChessRowBanned,
+    isChessRowBannedByBonds,
+    resolveBannedChessCharIds,
+  } = chessDexKernel;
+
+  const mkChess = (charId, charName, tier, bondIds, isHidden = false) => ({
+    chessId: `chess_${charId}_${tier}`,
+    identifier: 1,
+    tier,
+    isGolden: false,
+    charId,
+    charName,
+    status: { evolvePhase: "PHASE_2", charLevel: 50, skillLevel: 7, favorPoint: 0, equipLevel: 0 },
+    upgradeChessId: null,
+    upgradeNum: 3,
+    bondIds,
+    bondNames: bondIds,
+    garrisonIds: [],
+    chessType: "NORMAL",
+    defaultUniEquipId: null,
+    shopLevelSortId: 1,
+    isHidden,
+    isDiy: false,
+    defaultSkillIndex: 0,
+    backupCharId: null,
+    backupCharName: null,
+    backupCharPotRank: null,
+  });
+
+  const sampleRows = groupChess([
+    mkChess("char_kjerag", "单核谢拉格", 3, ["kjeragShip", "steadShip"]),
+    mkChess("char_dual", "双核谢炎", 4, ["kjeragShip", "yanShip"]),
+    mkChess("char_nocore_all", "无核全禁", 2, ["steadShip", "preciShip"]),
+    mkChess("char_nocore_part", "无核半禁", 2, ["steadShip", "raidShip"]),
+    mkChess("char_special", "特殊盟约", 3, ["steadShip", "emptyShip"]),
+    mkChess("char_hidden", "非售棋子", 5, ["kjeragShip"], true),
+  ]);
+
+  // 1) 未识别禁用时返回空集，图鉴不做拦截
+  const unready = resolveBannedChessCharIds(sampleRows, {
+    bannedBonds: [],
+    bannedCharIds: null,
+  });
+  check(
+    "棋子图鉴未识别禁用时不拦截（ADR-0245 §2）：bannedBonds 与 bannedCharIds 均空时返回空集合",
+    unready.size === 0 && sampleRows.every((r) => !isChessRowBanned(r, unready)),
+  );
+
+  // 2) 仅读到禁用盟约时的规则推导：单核全禁→禁、双核仅禁其一→不禁、无核全禁→禁、无核半禁/含特殊盟约/非售→不禁
+  const byBonds = resolveBannedChessCharIds(sampleRows, {
+    bannedBonds: ["kjeragShip", "steadShip", "preciShip"],
+    bannedCharIds: null,
+  });
+  const byBondsMap = new Map(sampleRows.map((r) => [r.charId, r]));
+  check(
+    "棋子图鉴按禁用盟约推导口径（ADR-0245 §2）：核心全禁 / 无核全禁才禁，双核保活、特殊盟约与非售不误杀",
+    byBonds.has("char_kjerag") &&
+      !byBonds.has("char_dual") &&
+      byBonds.has("char_nocore_all") &&
+      !byBonds.has("char_nocore_part") &&
+      !byBonds.has("char_special") &&
+      !byBonds.has("char_hidden") &&
+      isChessRowBannedByBonds(byBondsMap.get("char_dual"), new Set(["kjeragShip", "yanShip"])),
+    JSON.stringify([...byBonds]),
+  );
+
+  // 3) 单调并集（服务端本席禁人表 ∪ 盟约推导）+ hideBanned 过滤（ADR-0245 / ADR-0246）
+  const fromUnion = resolveBannedChessCharIds(sampleRows, {
+    bannedBonds: ["kjeragShip"],
+    bannedCharIds: new Set(["char_dual"]),
+  });
+  const keptVisible = filterChessRows(sampleRows, {
+    tier: 0,
+    cores: [],
+    adds: [],
+    noCore: false,
+    hideBanned: false,
+    bannedCharIds: fromUnion,
+  });
+  const hiddenOut = filterChessRows(sampleRows, {
+    tier: 0,
+    cores: [],
+    adds: [],
+    noCore: false,
+    hideBanned: true,
+    bannedCharIds: fromUnion,
+  });
+  check(
+    "棋子图鉴单调并集与隐藏切换（ADR-0245 / ADR-0246）：盟约推导与服务端禁人表取并集，hideBanned=true 隐藏被禁行",
+    fromUnion.size === 2 &&
+      fromUnion.has("char_dual") &&
+      fromUnion.has("char_kjerag") &&
+      keptVisible.length === sampleRows.length &&
+      hiddenOut.length === sampleRows.length - 2 &&
+      !hiddenOut.some((r) => r.charId === "char_dual" || r.charId === "char_kjerag"),
+    JSON.stringify([...fromUnion]),
+  );
+
+  // 4) UI 接线、点击拦截、详情自动关闭与 ADR-0063 边界
+  const adr0245 = read("docs/adr", "0245-chess-dex-ban-block-and-hide.md");
+  const chessTpl = chessSrc
+    .slice(chessSrc.indexOf("<template>"), chessSrc.indexOf("<style"))
+    .replace(/<!--[\s\S]*?-->/g, "");
+  check(
+    "棋子图鉴打叉禁点与隐藏开关接线（ADR-0245 §3）：禁用态禁点、详情自动收起、筛选条隐藏切换、遵守 ADR-0063",
+    /resolveBannedChessCharIds/.test(hudSrc) &&
+      /const chessHideBanned = ref\(false\)/.test(hudSrc) &&
+      /:banned-char-ids="chessBanReady \? chessBannedCharIds : null"/.test(hudSrc) &&
+      /:hide-banned="chessHideBanned"/.test(hudSrc) &&
+      /class="ia-pill ia-pill-ban"/.test(hudSrc) &&
+      /隐藏已禁/.test(hudSrc) &&
+      /if \(isBanned\(row\)\) return;/.test(chessSrc) &&
+      /watch\(bannedSet,/.test(chessSrc) &&
+      /:disabled="isBanned\(row\)"/.test(chessTpl) &&
+      /class="ban-mark"/.test(chessTpl) &&
+      /class="ri-ban-x"/.test(chessTpl) &&
+      !/点一下|点击|抓包 300|ADR-0245/.test(chessTpl) &&
+      /ADR-0245/.test(adr0245),
+  );
+}
+
+// ── Ban 选阶段干员推导统一、必禁准入条件与上限降档组合逻辑（ADR-0246）──
+{
+  const { groupChess, resolveBannedChessCharIds } = chessDexKernel;
+  const {
+    evaluateLineup,
+    formatExclusionSummary,
+    formatTriggeredCeiling,
+    normalizeLineupPresets,
+  } = lineupModelKernel;
+
+  const mkOp = (charId, charName, tier, bondIds) => ({
+    chessId: `chess_${charId}_${tier}`,
+    identifier: 1,
+    tier,
+    isGolden: false,
+    charId,
+    charName,
+    status: { evolvePhase: "PHASE_2", charLevel: 50, skillLevel: 7, favorPoint: 0, equipLevel: 0 },
+    upgradeChessId: null,
+    upgradeNum: 3,
+    bondIds,
+    bondNames: bondIds,
+    garrisonIds: [],
+    chessType: "NORMAL",
+    defaultUniEquipId: null,
+    shopLevelSortId: 1,
+    isHidden: false,
+    isDiy: false,
+    defaultSkillIndex: 0,
+    backupCharId: null,
+    backupCharName: null,
+    backupCharPotRank: null,
+  });
+
+  const rows = groupChess([
+    mkOp("char_171_bldsk", "华法琳", 3, ["skillfulShip", "docShip"]),
+    mkOp("char_1045_svash2", "凛御银灰", 6, ["kjeragShip", "skillfulShip", "investShip"]),
+    mkOp("char_202_demkni", "塞雷娅", 5, ["steadShip", "emptyShip"]),
+  ]);
+
+  // 1) Ban 选界面（802 仅给 bannedBonds，无个人禁人表）立即算出灵巧+聚合→华法琳与谢拉格→凛御银灰被禁
+  const banScreenBanned = resolveBannedChessCharIds(rows, {
+    bannedBonds: ["skillfulShip", "docShip", "kjeragShip", "steadShip"],
+    bannedCharIds: null,
+  });
+  const [warfarinPreset] = normalizeLineupPresets([
+    {
+      id: "warfarin_need",
+      name: "华法琳体系",
+      tier: "T1",
+      requiredBonds: ["lethaniaShip"],
+      members: [
+        { charId: "char_171_bldsk", required: true },
+        { charId: "char_1045_svash2", required: false },
+      ],
+    },
+  ]);
+  const evBanScreen = evaluateLineup(warfarinPreset, {
+    bannedBonds: ["skillfulShip", "docShip", "kjeragShip", "steadShip"],
+    bannedCharIds: banScreenBanned,
+  });
+  check(
+    "Ban 选阶段干员推导统一（ADR-0246 §2）：仅 802 禁用盟约即可立即识别灵巧+聚合→华法琳与谢拉格→凛御银灰被禁，不误杀塞雷娅",
+    banScreenBanned.has("char_171_bldsk") &&
+      banScreenBanned.has("char_1045_svash2") &&
+      !banScreenBanned.has("char_202_demkni") &&
+      evBanScreen.excluded &&
+      evBanScreen.blockedRequiredChars.includes("char_171_bldsk") &&
+      evBanScreen.bannedOptionalChars.includes("char_1045_svash2"),
+    JSON.stringify({ banned: [...banScreenBanned], ev: evBanScreen.blockedRequiredChars }),
+  );
+
+  // 2) 必禁准入条件：莱塔尼亚存在且卡西米尔不存在（含必禁干员与冲突清理）
+  const [condPreset] = normalizeLineupPresets([
+    {
+      id: "leth_no_kaz",
+      name: "纯莱塔尼亚",
+      tier: "T0",
+      requiredBonds: ["lethaniaShip"],
+      requireBannedBonds: ["kazimierzShip", "lethaniaShip"], // 冲突项 lethaniaShip 应被自动剔除
+      requireBannedChars: ["char_171_bldsk"],
+    },
+  ]);
+  const look = {
+    bondName: (id) =>
+      ({
+        lethaniaShip: "莱塔尼亚",
+        kazimierzShip: "卡西米尔",
+        kjeragShip: "谢拉格",
+        ursusShip: "乌萨斯",
+      }[id] ?? id),
+    charName: (id) => ({ char_171_bldsk: "华法琳" }[id] ?? id),
+  };
+  const evBothExist = evaluateLineup(condPreset, {
+    bannedBonds: [],
+    bannedCharIds: new Set(),
+  });
+  const evKazBannedOnly = evaluateLineup(condPreset, {
+    bannedBonds: ["kazimierzShip"],
+    bannedCharIds: new Set(),
+  });
+  const evAllMet = evaluateLineup(condPreset, {
+    bannedBonds: ["kazimierzShip", "skillfulShip", "docShip"],
+    bannedCharIds: new Set(["char_171_bldsk"]),
+  });
+  check(
+    "阵容必禁准入条件（ADR-0246 §3）：莱塔尼亚存在且卡西米尔/华法琳被禁才可选，未禁时给明确排除摘要",
+    condPreset.requireBannedBonds.join(",") === "kazimierzShip" &&
+      evBothExist.excluded &&
+      formatExclusionSummary(evBothExist, look) === "未禁盟约 卡西米尔 · 未禁干员 华法琳" &&
+      evKazBannedOnly.excluded &&
+      formatExclusionSummary(evKazBannedOnly, look) === "未禁干员 华法琳" &&
+      !evAllMet.excluded,
+    JSON.stringify({
+      both: formatExclusionSummary(evBothExist, look),
+      kazOnly: formatExclusionSummary(evKazBannedOnly, look),
+      met: evAllMet.excluded,
+    }),
+  );
+
+  // 3) 上限降档自定义组合逻辑：单条 或(any) / 且(all) + 多条 叠加(sum) / 不叠加(max)
+  const [orRulePreset, andRulePreset, multiMaxPreset, multiSumPreset] = normalizeLineupPresets([
+    {
+      id: "ceil_or",
+      name: "单条或降1",
+      tier: "T0",
+      ceilingRules: [
+        { id: "r1", bondIds: ["kjeragShip", "ursusShip"], charIds: [], match: "any", drop: 1 },
+      ],
+    },
+    {
+      id: "ceil_and",
+      name: "单条且降2",
+      tier: "T0",
+      ceilingRules: [
+        { id: "r1", bondIds: ["kjeragShip", "ursusShip"], charIds: [], match: "all", drop: 2 },
+      ],
+    },
+    {
+      id: "ceil_multi_max",
+      name: "多条不叠加",
+      tier: "T0",
+      ceilingCombine: "max",
+      ceilingRules: [
+        { id: "r1", bondIds: ["kjeragShip"], charIds: [], match: "any", drop: 1 },
+        { id: "r2", bondIds: ["ursusShip"], charIds: [], match: "any", drop: 1 },
+      ],
+    },
+    {
+      id: "ceil_multi_sum",
+      name: "多条叠加",
+      tier: "T0",
+      ceilingCombine: "sum",
+      ceilingRules: [
+        { id: "r1", bondIds: ["kjeragShip"], charIds: [], match: "any", drop: 1 },
+        { id: "r2", bondIds: ["ursusShip"], charIds: [], match: "any", drop: 1 },
+      ],
+    },
+  ]);
+  const oneCtx = { bannedBonds: ["kjeragShip"], bannedCharIds: new Set() };
+  const twoCtx = { bannedBonds: ["kjeragShip", "ursusShip"], bannedCharIds: new Set() };
+  const or1 = evaluateLineup(orRulePreset, oneCtx);
+  const or2 = evaluateLineup(orRulePreset, twoCtx);
+  const and1 = evaluateLineup(andRulePreset, oneCtx);
+  const and2 = evaluateLineup(andRulePreset, twoCtx);
+  const max2 = evaluateLineup(multiMaxPreset, twoCtx);
+  const sum2 = evaluateLineup(multiSumPreset, twoCtx);
+  check(
+    "上限降档自定义组合（ADR-0246 §4）：或规则 1/2 项皆降 1 档，且规则齐禁才降 2 档，多条支持叠加与不叠加取最高",
+    or1.totalDrop === 1 &&
+      or2.totalDrop === 1 &&
+      or2.effectiveTier === "T1" &&
+      and1.totalDrop === 0 &&
+      and1.effectiveTier === "T0" &&
+      and2.totalDrop === 2 &&
+      and2.effectiveTier === "T2" &&
+      formatTriggeredCeiling(and2.triggeredCeilings[0], look) === "同缺 谢拉格+乌萨斯（-2档）" &&
+      max2.totalDrop === 1 &&
+      max2.effectiveTier === "T1" &&
+      sum2.totalDrop === 2 &&
+      sum2.effectiveTier === "T2",
+    JSON.stringify({
+      or: [or1.totalDrop, or2.totalDrop],
+      and: [and1.totalDrop, and2.totalDrop],
+      multi: [max2.totalDrop, sum2.totalDrop],
+    }),
+  );
+
+  // 4) HudApp 与 LineupTab 统一接线与 ADR-0063 边界
+  const adr0246 = read("docs/adr", "0246-lineup-ban-screen-conditions-and-ceiling-logic.md");
+  const lineupTabSrc = read("src", "components", "LineupTab.vue");
+  const lineupTabTpl = lineupTabSrc
+    .slice(lineupTabSrc.indexOf("<template>"), lineupTabSrc.indexOf("<style"))
+    .replace(/<!--[\s\S]*?-->/g, "");
+  check(
+    "Ban 选推导统一接线与编辑界面边界（ADR-0246）：阵容推荐与编辑页均接入 lineupBannedCharIds，遵守 ADR-0063",
+    /const lineupBannedCharIds = computed/.test(hudSrc) &&
+      /bannedCharIds: lineupBannedCharIds\.value/.test(hudSrc) &&
+      /:banned-char-ids="lineupBannedCharIds"/.test(hudSrc) &&
+      /lineupBannedCharIds\.value\?\.has\(charId\)/.test(hudSrc) &&
+      /必禁条件（不存在才可选）/.test(lineupTabTpl) &&
+      /任一（或）/.test(lineupTabTpl) &&
+      /全部（且）/.test(lineupTabTpl) &&
+      /多条不叠加/.test(lineupTabTpl) &&
+      !/点一下|点击|抓包 300|ADR-0246/.test(lineupTabTpl) &&
+      /ADR-0246/.test(adr0246),
   );
 }
 

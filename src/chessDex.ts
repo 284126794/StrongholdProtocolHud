@@ -99,6 +99,21 @@ export interface ChessFilter {
   cores: readonly string[];
   adds: readonly string[];
   noCore: boolean;
+  /** 隐藏本局已被禁用的干员（ADR-0245） */
+  hideBanned?: boolean;
+  /** 本局被禁干员 charId 集合（可由 resolveBannedChessCharIds 生成） */
+  bannedCharIds?: ReadonlySet<string> | null;
+}
+
+/** 棋子图鉴的本局禁用输入（ADR-0245 §2） */
+export interface ChessBanContext {
+  /** 本局禁用盟约 id 列表；空数组表示尚未读到禁用盟约 */
+  bannedBonds: readonly string[];
+  /**
+   * 服务端本席禁用干员 `charId` 集合；`null` 或空集合表示尚未就绪，
+   * 此时在 `bannedBonds` 非空的情况下按盟约规则推导。
+   */
+  bannedCharIds: ReadonlySet<string> | readonly string[] | null;
 }
 
 /** 这名干员有没有核心（阵营）盟约 */
@@ -106,7 +121,64 @@ export function hasCoreBond(row: ChessCharRow): boolean {
   return (row.pieces[0]?.bondIds ?? []).some(isCoreBondId);
 }
 
-/** 按筛选条件过滤干员行（组内交集、组间交集）。`cores` / `adds` 空集 = 该组不设条件。 */
+/**
+ * 仅凭本局禁用盟约判定一名常规商店干员是否被禁（ADR-0245 §2）：
+ *   · 全部棋子均为 `isHidden`（非售）时不按盟约自动推导禁用；
+ *   · 具有核心（阵营）盟约时，必须其全部核心盟约均在禁用集中才判为禁用；
+ *   · 没有核心盟约时，必须具有至少一条盟约且其全部盟约均在禁用集中才判为禁用。
+ */
+export function isChessRowBannedByBonds(
+  row: ChessCharRow,
+  bannedBonds: ReadonlySet<string>,
+): boolean {
+  if (bannedBonds.size === 0) return false;
+  if (row.pieces.length > 0 && row.pieces.every((p) => p.isHidden)) return false;
+  const bonds = row.pieces[0]?.bondIds ?? [];
+  if (bonds.length === 0) return false;
+  const cores = bonds.filter(isCoreBondId);
+  if (cores.length > 0) {
+    return cores.every((id) => bannedBonds.has(id));
+  }
+  return bonds.every((id) => bannedBonds.has(id));
+}
+
+/**
+ * 解析当前对局被禁用的干员 `charId` 集合（ADR-0245 / ADR-0246）：
+ *   · 只要 `bannedBonds` 非空（包括 Ban 选 / 选策略阶段与仅内存路径），即按 `isChessRowBannedByBonds`
+ *     计算盟约对应的全部常规被禁干员（核心全禁、无核心全禁、双核保活、非售与特殊盟约不误杀）；
+ *   · 当服务端本席禁人表 `bannedCharIds` 非空时，将其（含自选位与个体禁用）并入同一集合；
+ *   · 二者均未就绪时返回空集合。
+ */
+export function resolveBannedChessCharIds(
+  rows: readonly ChessCharRow[],
+  ctx: ChessBanContext,
+): Set<string> {
+  const out = new Set<string>();
+  if (ctx.bannedBonds.length > 0) {
+    const bannedBondSet = new Set(ctx.bannedBonds);
+    for (const row of rows) {
+      if (isChessRowBannedByBonds(row, bannedBondSet)) {
+        out.add(row.charId);
+      }
+    }
+  }
+  if (ctx.bannedCharIds !== null) {
+    for (const id of ctx.bannedCharIds) {
+      if (id) out.add(id);
+    }
+  }
+  return out;
+}
+
+/** 单条干员行是否在给定的禁用集合中 */
+export function isChessRowBanned(
+  row: ChessCharRow,
+  bannedCharIds: ReadonlySet<string> | null | undefined,
+): boolean {
+  return Boolean(bannedCharIds && bannedCharIds.has(row.charId));
+}
+
+/** 按筛选条件过滤干员行（组内交集、组间交集，可选隐藏本局被禁干员）。`cores` / `adds` 空集 = 该组不设条件。 */
 export function filterChessRows(rows: readonly ChessCharRow[], f: ChessFilter): ChessCharRow[] {
   return rows.filter((row) => {
     if (f.tier && !row.tiers.includes(f.tier)) return false;
@@ -114,6 +186,7 @@ export function filterChessRows(rows: readonly ChessCharRow[], f: ChessFilter): 
     if (!f.cores.every((id) => bonds.includes(id))) return false;
     if (f.noCore && hasCoreBond(row)) return false;
     if (!f.adds.every((id) => bonds.includes(id))) return false;
+    if (f.hideBanned && f.bannedCharIds?.has(row.charId)) return false;
     return true;
   });
 }
