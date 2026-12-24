@@ -5632,7 +5632,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
          拖动交给 Rust 的 `hud_drag`（`SetWindowPos` + `SWP_NOACTIVATE`），不走原生拖动 ——
          游戏全屏时我们的窗口点得到但激活不了，原生拖动会原地不动（ADR-0100）。 -->
     <header v-if="!IS_LIVE" class="ia-bar" @pointerdown="dragInfo" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag">
-      <span class="ia-brand">卫戍 HUD</span>
+      <span class="ia-brand">卫戍 HUD · 阵容版</span>
       <span class="ia-stat" :class="`is-${liveStatus.cls}`" :title="liveStatus.hint || undefined">
         <i />{{ liveStatus.text }}
       </span>

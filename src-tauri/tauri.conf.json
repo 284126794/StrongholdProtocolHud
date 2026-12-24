@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "hud",
-        "title": "卫戍 HUD · 实况",
+        "title": "卫戍 HUD · 阵容版 · 实况",
         "width": 320,
         "height": 556,
         "resizable": false,
@@ -30,7 +30,7 @@
       },
       {
         "label": "hud-info",
-        "title": "卫戍 HUD · 图鉴与记录",
+        "title": "卫戍 HUD · 阵容版 · 图鉴与记录",
         "width": 560,
         "height": 820,
         "minWidth": 320,
@@ -49,7 +49,7 @@
       },
       {
         "label": "hud-overlay",
-        "title": "卫戍 HUD · 路线覆盖层",
+        "title": "卫戍 HUD · 阵容版 · 路线覆盖层",
         "width": 910,
         "height": 512,
         "resizable": false,
