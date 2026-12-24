@@ -12,8 +12,8 @@
 
 | 窗口 | 标题 | 形态 | 放什么 |
 |---|---|---|---|
-| `hud` | 卫戍 HUD · 实况 | 320 宽、高度跟内容、整窗透明、一直收鼠标 | 回合计数 / 本回合出怪 / 盟约 / 悬赏 / 干员输出 |
-| `hud-info` | 卫戍 HUD · 图鉴与记录 | 普通置顶窗，可缩放、可拖动 | 敌人与棋子图鉴、对局记录、详情卡、设置 |
+| `hud` | 卫戍 HUD · 实况 | 320 宽、高度跟内容、整窗透明、一直收鼠标 | 本局首领 / 盟约 / **阵容推荐** / 回合计数 / 本回合出怪 / 悬赏 / 干员输出 |
+| `hud-info` | 卫戍 HUD · 图鉴与记录 | 普通置顶窗，可缩放、可拖动 | 敌人与棋子图鉴、对局记录、**阵容编辑**、详情卡、设置 |
 | `hud-overlay` | 卫戍 HUD · 路线覆盖层 | 透明置顶、**点击穿透**、跟随游戏客户区 | 准备阶段把入场路线画在游戏画面上 |
 
 **对游戏只读**：不写内存、不注入、不挂钩子、不修改游戏文件、不收集遥测。它只做两件事 ——
@@ -37,10 +37,22 @@
 - **干员输出**：本回合我方每名干员的输出与合计；首领回合可切「总伤害 / DPS」，另有榜单前三与
   每位玩家对领袖的伤害；悬停看伤害类型构成与单次最高伤害。
 - **本局首领与盟约**：本局首领（隐藏首领到第 15 回合才出现）、可用 / 禁用的核心与附加盟约。
+- **阵容推荐（[ADR-0244](docs/adr/0244-lineup-presets-and-ban-recommendations.md)）**：识别到本局禁用盟约与个人禁用干员后，
+  自动从预设阵容中排除不可用体系；触发「上限变化」缺失（如缺外挂盟约 / 干员）的体系不排除而是自动下调优先级梯度，
+  其余体系按实时梯度降序排入下拉框，选中后直接展示推荐开局策略、盟约条件、干员需求（含必要 / 精锐 / 任选组标记）与运营思路。
 
 <p align="center">
   <img src="docs/images/readme/live.png" width="320" alt="实况窗：本局首领、盟约、出现回合、本回合出怪与干员输出">
   <img src="docs/images/readme/bounty.png" width="320" alt="悬赏：游戏给出的 6 张候选卡、谁选了哪张，飞行怪卡片带路线入口">
+</p>
+
+**阵容自定义预编辑** —— 信息窗右侧新增「阵容编辑」常驻标签页，从当期盟约 / 干员 / 策略数据集中组建并保存多套预设体系：
+支持 `T0`~`T3` 优先级梯度、必需盟约与盟约任选组、干员需求（可标必要干员、目标精锐、任选干员组）、上限缺失降档规则与变阵说明、
+推荐开局策略（可空、可多选）及自定义运营思路文本。保存后即时同步至实况窗，并随本机 `config.json` 持久化。
+
+<p align="center">
+  <img src="docs/images/readme/lineups-editor.png" width="440" alt="信息窗阵容编辑：预设列表、本局可用与上限降档状态">
+  <img src="docs/images/readme/lineups-live.png" width="260" alt="实况窗阵容推荐：自动排 Ban、上限降档排序与下拉查看思路">
 </p>
 
 **详细的对局记录** —— 每局落盘到 `%APPDATA%\com.arknights.strongholdhud\matches\`，历史里能回看每回合的
@@ -137,7 +149,7 @@ pnpm checksums                          # 生成 SHA256SUMS.txt
 ## 发版
 
 发版不在本机做：[`release.yml`](.github/workflows/release.yml) 在 `v*` tag 上构建（`workflow_dispatch`
-可干跑）—— 取数据包 → 逐文件对锁 → 带数据跑全量 `verify` → `pnpm tauri build` → `pnpm checksums` →
+可干跑）—— 取数据包（优先本仓 Release，未找到时回落上游公开数据包）→ 逐文件对锁 → 带数据跑全量 `verify` → `pnpm tauri build` → `pnpm checksums` →
 出构建来源证明 → 把安装器 / 绿色版 / `SHA256SUMS.txt` 挂到发布页。exe 会自报构建 commit（`build.rs`
 注入，自检面板可见），所以「这个 exe 是哪次构建」不靠发布页也能核。
 
@@ -147,8 +159,8 @@ pnpm checksums                          # 生成 SHA256SUMS.txt
 ## 仓库结构
 
 ```
-src/                 前端：HudApp.vue + 10 个组件 + 领域内核（liveRounds / cameraProjection / hudModel /
-                     matchHistory / autochessScale …）
+src/                 前端：HudApp.vue + 11 个组件（含 LineupTab）+ 领域内核（lineupModel / liveRounds /
+                     cameraProjection / hudModel / matchHistory / autochessScale …）
 src-tauri/src/       Rust：hud（窗口/布局/热键）、memrounds（只读内存）、netsniff（抓包）、history（对局历史）、
                      overlay / shot / tray / config / instance / win
 packages/sph-kit/    领域层（数据加载 / 地图 / 盟约 / 敌人 / 富文本）

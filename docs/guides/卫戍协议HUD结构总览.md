@@ -1,6 +1,6 @@
 # 卫戍协议 HUD：界面逻辑 / 中间产物 / 依赖关系
 
-> **结论**：HUD = **实况窗** `hud`（游戏状态 / 盟约 / 悬赏，固定 320 宽、高度跟内容、**整窗透明、一直收鼠标**，ADR-0094）+ **信息窗** `hud-info`（敌人图鉴 / 棋子图鉴 / 对局记录 / 内存转储，普通置顶窗、可自由缩放）+ 游戏画面上的路线覆盖层 `hud-overlay`（ADR-0071，仍点击穿透）。两个记录板家族窗口共用一份 `HudApp.vue`，按窗口 label 分成 `live` / `info` 两组画。数据来自两条互不依赖的输入线（**网络旁路** / **只读内存**）加一份构建期静态数据；OCR 那条线已从 HUD 下线。本局状态收敛到 `config.hudRun`（`HudRun`），窗口位置 / 尺寸收敛到 `hudPos` / `hudInfoPos` / `hudInfoSize`。本篇是结构索引：哪一层在哪、数据从哪到哪、改一处牵动哪几处。
+> **结论**：HUD = **实况窗** `hud`（游戏状态 / 盟约 / 阵容推荐 / 悬赏 / 输出，固定 320 宽、高度跟内容、**整窗透明、一直收鼠标**，ADR-0094）+ **信息窗** `hud-info`（敌人图鉴 / 棋子图鉴 / 对局记录 / 阵容编辑 / 内存转储，普通置顶窗、可自由缩放）+ 游戏画面上的路线覆盖层 `hud-overlay`（ADR-0071，仍点击穿透）。两个记录板家族窗口共用一份 `HudApp.vue`，按窗口 label 分成 `live` / `info` 两组画。数据来自两条互不依赖的输入线（**网络旁路** / **只读内存**）加一份构建期静态数据；OCR 那条线已从 HUD 下线。本局状态收敛到 `config.hudRun`（`HudRun`），预设阵容收敛到 `config.lineups`（`LineupPreset[]`，ADR-0244），窗口位置 / 尺寸收敛到 `hudPos` / `hudInfoPos` / `hudInfoSize`。本篇是结构索引：哪一层在哪、数据从哪到哪、改一处牵动哪几处。
 
 相关 ADR：0037 / 0038 / 0041–0044 / 0046 / 0047 / 0049–0050 / 0053–0055 / 0057–0062 / 0063 / 0065 / 0068 / 0069 / 0071–0091（标题见 `docs/adr/`）。
 
@@ -35,27 +35,30 @@
 
 | label | 角色 | 尺寸 | 焦点 |
 |---|---|---|---|
-| `hud` | **实况窗**：游戏状态 / 盟约 / 悬赏；**整窗透明、一直收鼠标**（ADR-0094） | 宽固定 **320**，高 = 内容（`resize_hud`，夹在 `[220, 屏高−48]`；首次落在右上角） | `focusable:false`（点了不把游戏挤下去） |
-| `hud-info` | **信息窗**：敌人图鉴 / 棋子图鉴 / 对局记录 / 内存转储（四个分段 Tab，转储只在开发构建） | 用户拖（默认 560 × 820，最小 320 × 240），存 `config.hudInfoSize`；首次落在实况窗左边 | `focusable:true`（要能滚、能拖、能用下拉） |
+| `hud` | **实况窗**：游戏状态 / 盟约 / 阵容推荐 / 悬赏 / 输出；**整窗透明、一直收鼠标**（ADR-0094 / ADR-0244） | 宽固定 **320**，高 = 内容（`resize_hud`，夹在 `[120, 屏高−48]`；首次落在右上角） | `focusable:false`（点了不把游戏挤下去） |
+| `hud-info` | **信息窗**：敌人图鉴 / 棋子图鉴 / 对局记录 / 阵容编辑 / 内存转储（五个分段 Tab，转储只在开发构建） | 用户拖（默认 560 × 820，最小 320 × 240），存 `config.hudInfoSize`；首次落在实况窗左边 | `focusable:true`（要能滚、能拖、能用下拉与输入） |
 | `hud-overlay` | 游戏画面上的路线覆盖层（ADR-0071）：点击穿透、跟随游戏客户区、不参与布局 | 910 × 512 起（按客户区物理像素重摆） | `focusable:false` |
 
 `tauri.conf.json` 的初始高度只是「前端还没量出内容高度」时的第一帧（实况窗 556）。
 
 **两窗各自的显隐（ADR-0099）**：信息窗 = 自己的 bool（`Ctrl+Alt+H` / 托盘左键 / 应用栏「最小化」）；实况窗 = `hud` 意图 && 游戏开着 && 前台是游戏**或本 HUD 自己的窗口**（前台轮询 400 ms，ToolHelp 认 `Arknights.exe`；藏要等 700 ms，显示立刻）。两者都藏起来时，**托盘图标**是唯一的可见锚点（左键切信息窗，右键菜单有 `hud` 与退出）。
 
-### 1.2 块台账：七块、两组、常显
+### 1.2 块台账：十块、两组、常显
 
-台账只有一份：`src/hudSections.ts` 的 `HUD_SECTIONS`（7 条）。每组画哪几块、`HudApp.vue` 的渲染顺序、`verify_hud` 的分组断言全从它派生。
+台账只有一份：`src/hudSections.ts` 的 `HUD_SECTIONS`（10 条）。每组画哪几块、`HudApp.vue` 的渲染顺序、`verify_hud` 的分组断言全从它派生。
 
 | 块 id | 名字 | 归哪个窗口 | 说明 |
 |---|---|---|---|
 | `status` | 游戏状态 | 实况窗 `hud` | 计数行（特异 + 本局 3 类）+ 本局首领（R15 起加隐藏首领）+ 本回合出怪卡片 |
 | `bonds` | 盟约 | 实况窗 `hud` | 本局可用的主要 / 附加盟约 |
+| `lineup` | 阵容推荐 | 实况窗 `hud` | 按本局禁用筛选预设阵容、上限降档排序、下拉查看干员需求 / 策略 / 运营思路（仅桌面实况窗，ADR-0244） |
 | `bounty` | 悬赏 | 实况窗 `hud` | 本回合额外怪 + 6 张候选卡 |
+| `output` | 输出 | 实况窗 `hud` | 本回合我方每名干员的总输出 / 首领输出榜单（ADR-0176） |
 | `enemies` | 敌人图鉴 | 信息窗 `hud-info` | 7 类特训 + 首领，点开是头像网格 |
 | `chess` | 棋子图鉴 | 信息窗 `hud-info` | 一格一名干员，点开看这一枚 |
-| `records` | 对局记录 | 信息窗 `hud-info` | 三段视图：本局 / 历史列表 / 某一局详情（ADR-0065） |
-| `debug` | 内存转储（临时） | 信息窗 `hud-info` | 每拍内存读数摊成等宽文本（ADR-0049，**现在常显**） |
+| `records` | 对局记录 | 信息窗 `hud-info` | 对局历史列表与单局详情（ADR-0065 / ADR-0177） |
+| `lineups` | 阵容编辑 | 信息窗 `hud-info` | 预设阵容管理与编辑：优先级梯度、禁用条件、上限变化规则、干员需求、推荐策略与运营思路（ADR-0244） |
+| `debug` | 内存转储（临时） | 信息窗 `hud-info` | 每拍内存读数摊成等宽文本（ADR-0049，仅开发构建可见） |
 
 没有「显示 / 浮动」两个开关，也不再有「浮出 / 收回 / 收起」——一块要么属于实况窗，要么属于信息窗，且总是画着（ADR-0091 §3）。`records` 内部的三段视图是同一个 `section` 里的 `recView`，**不是新块**。
 
@@ -235,6 +238,7 @@ memrounds::start(force)
 | `hud-opened` | `()` | `show_hud` | 两个记录板窗口 |
 | `hud-click-through` | `boolean` | `set_click_through` / 打开时复位 | 两个记录板窗口 |
 | `chess-bonus` | `Record<string, number>` | `save_chess_bonus` | 两个记录板窗口 |
+| `lineups-updated` | `LineupPreset[]` | `save_lineups`（ADR-0244） | 实况窗（信息窗为写入方） |
 | `route-overlay` | `RouteOverlayPayload`（底图像素 + `fit`） | `show_route_overlay`（ADR-0071） | `hud-overlay` |
 
 ### 3.3 前端派生（视图产物，computed）
@@ -264,11 +268,11 @@ src/main.ts ──按 window label 挂载──→ components/HudApp.vue（两�
                        └─ components/HudSelfCheck.vue（只有信息窗渲染，独立 Vue 实例）
 
 HudApp.vue ─→ api.ts / configStore.ts（@tauri-apps/api + config）、browserPreview.ts、
-              hudSections.ts（块台账 + 两组划分）、hudModel.ts（HudRun 内核）、
+              hudSections.ts（块台账 + 两组划分）、hudModel.ts（HudRun 内核）、lineupModel.ts（阵容预设与筛选降档，ADR-0244）、
               liveRounds.ts（内存快照解释）、hudStatus.ts（状态块）、hudRecords.ts（记录块）、
               hudOutput.ts（输出投影，ADR-0210）、chessIdentity.ts（棋子身份，ADR-0211）、
               hudDebug.ts（转储文本）、bountyModel.ts（悬赏文案）、autochessScale.ts（四维加成）、enemyOverrides.ts（关卡覆盖值）、
-              autochessUiIcons.ts、textMatch.ts、components/HudIcon.vue
+              autochessUiIcons.ts、textMatch.ts、components/{HudIcon, LineupTab, BandIcon, ChessDex, EnemySheet, HistoryList}.vue
 packages/sph-kit/src/ ──→ @kit/*：data / dataTypes / mapModel / bondModel / enemyModel /
               homography / utils / components{EnemyAvatar, RichText}.vue
 ```
@@ -308,7 +312,7 @@ lib.rs（setup / commands / events；`log_line` / `win_of` 在这里）
 | 类别 | 命令 | 说明 |
 |---|---|---|
 | 窗口 | `open_hud` / `resize_hud` / `hud_state` | `resize_hud` 只收**实况窗**的高度；信息窗尺寸走窗口自身缩放 + `Resized` 事件；穿透那套命令已删（ADR-0094） |
-| 记录板数据 | `save_hud_run` / `hud_run_snapshot` / `save_stage_calibrations` / `save_chess_bonus` | **补丁命令**，只写一个字段 |
+| 记录板数据 | `save_hud_run` / `hud_run_snapshot` / `save_stage_calibrations` / `save_chess_bonus` / `save_lineups` | **补丁命令**，只写一个字段（其中 `save_lineups` 落盘 `config.lineups` 并广播 `lineups-updated`，ADR-0244） |
 | 对局历史 | `history_list` / `history_get` / `history_delete` / `history_reveal` | 只读 `matches\`（`delete` 是唯一的写）；前端只传文件名，Rust 侧白名单校验 |
 | 内存 | `rounds_start(force)` / `rounds_stop` / `rounds_state` | 正常运行不调（自动编排在 Rust），留作排查 |
 | 网络 | `net_start` / `net_stop` / `net_state` | 幂等；每个窗口挂载 / 打开时都会调 `net_start` |
