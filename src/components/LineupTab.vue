@@ -4,7 +4,7 @@
  *   · 列表态：展示已保存的预设阵容（顺序可上移 / 下移、复制、编辑、两步删除），
  *     对局已识别禁用信息时同步标出每套阵容的本局状态（可用 / 降档 / 已排除）；
  *   · 编辑态：设置名称、优先级梯度（T0~T3）、必需盟约与盟约任选组、
- *     干员需求（可标必要 / 精锐）与干员任选组、上限变化降档规则、推荐开局策略与运营思路文本。
+ *     干员需求与干员任选组、道中抓卡、上限变化降档规则、推荐开局策略与运营思路文本。
  *
  * 文案遵循 ADR-0063：只保留状态与数据标签，不写操作引导或内部 ID。
  */
@@ -339,12 +339,14 @@ const form = ref<LineupPreset>(createEmptyLineupPreset("draft"));
 /**
  * 当前干员池点击的目标去向：
  *   - `{ kind: "main" }` → 阵容固定干员 `form.members`
+ *   - `{ kind: "transit" }` → 道中抓卡 `form.transitMembers`
  *   - `{ kind: "group", index }` → 第 `index` 个干员任选组
  *   - `{ kind: "ceiling", index }` → 第 `index` 条上限变化规则的 `charIds`
  *   - `{ kind: "requireBanned" }` → 必禁干员 `form.requireBannedChars`
  */
 type OpPickTarget =
   | { kind: "main" }
+  | { kind: "transit" }
   | { kind: "group"; index: number }
   | { kind: "ceiling"; index: number }
   | { kind: "requireBanned" };
@@ -652,6 +654,7 @@ function toggleOpAddFilter(bondId: string) {
 function isOpPickedInTarget(charId: string): boolean {
   const t = opTarget.value;
   if (t.kind === "main") return form.value.members.some((m) => m.charId === charId);
+  if (t.kind === "transit") return form.value.transitMembers.some((m) => m.charId === charId);
   if (t.kind === "group") {
     return form.value.memberGroups[t.index]?.members.some((m) => m.charId === charId) ?? false;
   }
@@ -663,10 +666,11 @@ function isOpPickedInTarget(charId: string): boolean {
 
 function pickOperatorFromPool(charId: string) {
   const t = opTarget.value;
-  if (t.kind === "main") {
-    const idx = form.value.members.findIndex((m) => m.charId === charId);
-    if (idx >= 0) form.value.members.splice(idx, 1);
-    else form.value.members.push({ charId });
+  if (t.kind === "main" || t.kind === "transit") {
+    const members = t.kind === "main" ? form.value.members : form.value.transitMembers;
+    const idx = members.findIndex((m) => m.charId === charId);
+    if (idx >= 0) members.splice(idx, 1);
+    else members.push({ charId });
     return;
   }
   if (t.kind === "group") {
@@ -696,6 +700,7 @@ const opTargetLabel = computed(() => {
   if (t.kind === "group") return `任选组 #${t.index + 1}`;
   if (t.kind === "ceiling") return `上限规则 #${t.index + 1}`;
   if (t.kind === "requireBanned") return "必禁干员";
+  if (t.kind === "transit") return "道中抓卡";
   return "阵容固定干员";
 });
 
@@ -1040,12 +1045,19 @@ defineExpose({ submitSave });
             </div>
           </div>
 
-          <!-- 干员需求 -->
-          <div v-if="p.members.length || p.memberGroups.length" class="lt-row">
-            <span class="lt-k">干员</span>
+          <!-- 最终阵容与道中抓卡 -->
+          <div
+            v-for="row in [
+              { label: '干员', members: p.members, groups: p.memberGroups },
+              { label: '道中', members: p.transitMembers, groups: [] },
+            ].filter((r) => r.members.length || r.groups.length)"
+            :key="row.label"
+            class="lt-row"
+          >
+            <span class="lt-k">{{ row.label }}</span>
             <div class="lt-ops">
               <span
-                v-for="m in p.members"
+                v-for="m in row.members"
                 :key="m.charId"
                 class="lt-op"
                 :class="{ elite: m.elite, req: m.required, banned: isCharBanned(m.charId) }"
@@ -1065,7 +1077,7 @@ defineExpose({ submitSave });
                 <i v-if="isCharBanned(m.charId)" class="lt-badge ban">禁</i>
               </span>
               <span
-                v-for="(mg, gi) in p.memberGroups"
+                v-for="(mg, gi) in row.groups"
                 :key="`mg-${gi}`"
                 class="lt-mgroup"
               >
@@ -1783,6 +1795,52 @@ defineExpose({ submitSave });
             </span>
           </div>
           <p v-else class="lt-muted">未添加组员</p>
+        </div>
+
+        <div class="lt-subcard" :class="{ active: opTarget.kind === 'transit' }">
+          <div class="lt-subcard-head">
+            <span class="lt-sub-title">道中抓卡</span>
+            <span class="lt-count">{{ form.transitMembers.length }} 名 · 仅商店提醒，不计入最终阵容</span>
+            <span class="grow" />
+            <button
+              type="button"
+              class="lt-mini-btn"
+              :class="{ on: opTarget.kind === 'transit' }"
+              @click="opTarget = opTarget.kind === 'transit' ? { kind: 'main' } : { kind: 'transit' }"
+            >
+              {{ opTarget.kind === "transit" ? "选人中" : "选道中干员" }}
+            </button>
+          </div>
+          <div v-if="form.transitMembers.length" class="lt-picked-ops">
+            <span
+              v-for="(m, i) in form.transitMembers"
+              :key="m.charId"
+              class="lt-edit-op"
+              :class="{ elite: m.elite }"
+            >
+              <span class="lt-op-face">
+                <img
+                  v-if="!badAvatars.has(m.charId)"
+                  :src="`/avatar/${m.charId}.png`"
+                  alt=""
+                  loading="lazy"
+                  @error="markAvatarBad(m.charId)"
+                />
+                <span v-else class="lt-op-letter">{{ charInitial(charNameOf(m.charId)) }}</span>
+              </span>
+              <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
+              <button
+                type="button"
+                class="lt-flag elite"
+                :class="{ on: m.elite }"
+                title="目标精锐"
+                @click="toggleMemberElite(m)"
+              >
+                精
+              </button>
+              <button type="button" class="lt-op-x" @click="form.transitMembers.splice(i, 1)">×</button>
+            </span>
+          </div>
         </div>
 
         <!-- 数据集干员选择器 -->

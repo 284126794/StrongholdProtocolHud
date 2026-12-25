@@ -6922,6 +6922,17 @@ check(
       !/点一下|点击|抓包 300|ADR-0244/.test(lineupTabTpl) &&
       !/点一下|点击|抓包 300|ADR-0244/.test(liveLineupBlock),
   );
+  check(
+    "道中抓卡编辑与实况窗提醒接线（ADR-0248），遵守 ADR-0063",
+    /道中抓卡/.test(lineupTabVue) &&
+      /选道中干员/.test(lineupTabVue) &&
+      /transitMembers/.test(lineupTabVue) &&
+      /道中/.test(hudSrc) &&
+      /transitMembers/.test(hudSrc) &&
+      /transitShopHitCount/.test(hudSrc) &&
+      /\btransit\b/.test(hudSrc) &&
+      !/ADR-0248/.test(lineupTabTpl + liveLineupBlock),
+  );
 }
 
 // ── 棋子图鉴按本局禁用干员打叉禁点与隐藏切换（ADR-0245）──
@@ -7259,7 +7270,7 @@ check(
   );
 }
 
-// ── 预设导入导出、首领/特训条件与实况窗追牌商店高亮（ADR-0247）──
+// ── 预设导入导出、首领/特训条件与实况窗追牌商店高亮（ADR-0247 / ADR-0248）──
 {
   const {
     buildLineupOwnedMap,
@@ -7501,7 +7512,7 @@ check(
     owner: 1,
     resolver: trackResolver,
   });
-  const [trackPreset] = normalizeLineupPresets([
+  const [trackPreset, transitPreset] = normalizeLineupPresets([
     {
       id: "track_demo",
       name: "追踪测试",
@@ -7515,13 +7526,18 @@ check(
         { need: 1, required: true, members: [{ charId: "char_vigil" }, { charId: "char_alt" }] },
       ],
     },
+    {
+      members: [{ charId: "char_vigil" }],
+      transitMembers: [
+        { charId: "char_alt", required: true },
+        { charId: "char_judge", elite: true },
+        { charId: "char_lapp", elite: true },
+        { charId: "char_lisa" },
+      ],
+    },
   ]);
-  const prog = trackLineupProgress(trackPreset, {
-    owned: ownedMap,
-    shop: prepShop,
-    bannedCharIds: null,
-    active: true,
-  });
+  const prep = { owned: ownedMap, shop: prepShop, bannedCharIds: null, active: true };
+  const prog = trackLineupProgress(trackPreset, prep);
   check(
     "实况窗追牌与备战商店高亮纯内核（ADR-0247 §3）：精锐完成/初始待精/任选组达标、扣已买槽位、作战期不亮店",
     ownedMap.get("char_lapp")?.elite === 1 &&
@@ -7548,7 +7564,44 @@ check(
     }),
   );
 
-  // 4) UI 接线与 ADR-0063 边界
+  // 4) 道中抓卡与最终阵容分别计数，共用同一份持仓和商店。
+  const transitOnly = parseLineupsImport('{"transitMembers":[{"charId":"char_judge"}]}');
+  check(
+    "道中抓卡导入导出（ADR-0248）：旧预设默认空，可单独导入，忽略必要标记，JSON / 分享码保留精锐目标",
+    trackPreset.transitMembers.length === 0 &&
+      transitOnly.ok &&
+      transitPreset.transitMembers[0].required === undefined &&
+      [exportLineupsJson([transitPreset]), encodeLineupShareCode([transitPreset])].every((text) => {
+        const result = parseLineupsImport(text);
+        return result.ok &&
+          JSON.stringify(result.lineups[0].transitMembers) === JSON.stringify(transitPreset.transitMembers);
+      }),
+  );
+  const progress = trackLineupProgress(transitPreset, prep);
+  const { transit } = progress;
+  const ordinary = transitOnly.ok && trackLineupProgress(transitOnly.lineups[0], prep);
+  const bannedCharIds = new Set(["char_alt"]);
+  const banned = trackLineupProgress(transitPreset, { ...prep, bannedCharIds });
+  const battle = trackLineupProgress(transitPreset, { ...prep, shop: battleShop });
+  check(
+    "道中抓卡（ADR-0248）：未持有和待精锐亮店，已持有、已买槽位、被禁和作战期不亮，禁用与计数独立",
+    progress.doneCount === 1 &&
+      progress.totalCount === 1 &&
+      progress.shopHitCount === 0 &&
+      progress.transitShopHitCount === 2 &&
+      transit.char_alt.status === "missing" && transit.char_alt.inShop &&
+      transit.char_judge.status === "partial" && transit.char_judge.inShop &&
+      transit.char_lapp.status === "done" && !transit.char_lapp.inShop &&
+      !transit.char_lisa.inShop &&
+      ordinary && ordinary.totalCount === 0 &&
+      ordinary.transit.char_judge.status === "done" && !ordinary.transit.char_judge.inShop &&
+      !evaluateLineup(transitPreset, { bannedBonds: [], bannedCharIds }).excluded &&
+      !banned.transit.char_alt.inShop && banned.transitShopHitCount === 1 &&
+      !battle.transit.char_judge.inShop && battle.transitShopHitCount === 0,
+    JSON.stringify(progress),
+  );
+
+  // 5) UI 接线与 ADR-0063 边界
   const adr0247 = read("docs/adr", "0247-lineup-transfer-boss-enemy-and-live-tracking.md");
   const lineupTabSrc = read("src", "components", "LineupTab.vue");
   const lineupTabTpl = lineupTabSrc

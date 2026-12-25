@@ -96,6 +96,8 @@ export interface LineupPreset {
   members: LineupMember[];
   /** 任选干员组（`required !== false` 的组可用人数 < need 即排除） */
   memberGroups: LineupMemberGroup[];
+  /** 道中抓卡：只追踪持有与商店出货，不参与阵容排除和成型计数 */
+  transitMembers: LineupMember[];
   /** 上限变化规则（触发时降档，不排除） */
   ceilingRules: LineupCeilingRule[];
   /** 多条上限规则同时触发时的合并方式：`"sum"` 叠加（缺省）或 `"max"` 取最高不叠加（ADR-0246 §4） */
@@ -208,7 +210,7 @@ function clampInt(raw: unknown, min: number, max: number, fallback: number): num
   return Math.min(max, Math.max(min, Math.round(raw)));
 }
 
-export function normalizeLineupMembers(raw: unknown): LineupMember[] {
+export function normalizeLineupMembers(raw: unknown, allowRequired = true): LineupMember[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: LineupMember[] = [];
@@ -219,7 +221,7 @@ export function normalizeLineupMembers(raw: unknown): LineupMember[] {
     if (!charId || seen.has(charId)) continue;
     seen.add(charId);
     const member: LineupMember = { charId };
-    if (o.required === true) member.required = true;
+    if (allowRequired && o.required === true) member.required = true;
     if (o.elite === true) member.elite = true;
     out.push(member);
   }
@@ -246,9 +248,7 @@ export function normalizeLineupMemberGroups(raw: unknown): LineupMemberGroup[] {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const o = item as Record<string, unknown>;
-    const members = normalizeLineupMembers(o.members).map((m) =>
-      m.elite ? { charId: m.charId, elite: true } : { charId: m.charId },
-    );
+    const members = normalizeLineupMembers(o.members, false);
     if (!members.length) continue;
     const need = clampInt(o.need, 1, members.length, 1);
     const group: LineupMemberGroup = { need, members };
@@ -299,6 +299,7 @@ export function createEmptyLineupPreset(id: string): LineupPreset {
     bondGroups: [],
     members: [],
     memberGroups: [],
+    transitMembers: [],
     ceilingRules: [],
     ceilingCombine: "sum",
     bandIds: [],
@@ -339,6 +340,7 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
   const bondGroups = normalizeLineupBondGroups(o.bondGroups);
   const members = normalizeLineupMembers(o.members);
   const memberGroups = normalizeLineupMemberGroups(o.memberGroups);
+  const transitMembers = normalizeLineupMembers(o.transitMembers, false);
   const ceilingRules = normalizeLineupCeilingRules(o.ceilingRules);
   const ceilingCombine: LineupCeilingCombine = o.ceilingCombine === "max" ? "max" : "sum";
   const bandIds = uniqueStrings(o.bandIds);
@@ -358,6 +360,7 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
     bondGroups,
     members,
     memberGroups,
+    transitMembers,
     ceilingRules,
     ceilingCombine,
     bandIds,
@@ -743,6 +746,7 @@ const KNOWN_PRESET_KEYS = [
   "bondGroups",
   "members",
   "memberGroups",
+  "transitMembers",
   "ceilingRules",
   "bandIds",
   "notes",
@@ -870,12 +874,16 @@ export interface LineupProgress {
   members: Record<string, LineupMemberTrack>;
   /** 任选干员组追踪（与 `preset.memberGroups` 一一对应） */
   groups: LineupGroupTrack[];
+  /** 道中抓卡追踪（key = charId） */
+  transit: Record<string, LineupMemberTrack>;
   /** 已完成项总数（固定干员完成数 + 已凑齐任选组数） */
   doneCount: number;
   /** 总需求项数（未禁固定干员数 + 任选组数） */
   totalCount: number;
-  /** 当前商店刷出且仍需抓取的目标干员去重数 */
+  /** 当前商店刷出且仍需抓取的最终阵容干员去重数 */
   shopHitCount: number;
+  /** 当前商店刷出且仍需抓取的道中干员数 */
+  transitShopHitCount: number;
 }
 
 /**
@@ -974,7 +982,7 @@ function memberStatusOf(
   return "done";
 }
 
-/** 计算一套预设在当前实时对局中的追牌与商店出货高亮状态（ADR-0247 §3） */
+/** 计算一套预设在当前实时对局中的追牌与商店出货高亮状态（ADR-0247 §3、ADR-0248） */
 export function trackLineupProgress(
   preset: LineupPreset,
   input: {
@@ -986,28 +994,39 @@ export function trackLineupProgress(
 ): LineupProgress {
   const { owned, shop, bannedCharIds, active } = input;
   const members: Record<string, LineupMemberTrack> = {};
+  const transit: Record<string, LineupMemberTrack> = {};
   const shopHitIds = new Set<string>();
+  let transitShopHitCount = 0;
   let doneCount = 0;
   let totalCount = 0;
 
-  for (const m of preset.members) {
-    const banned = Boolean(bannedCharIds?.has(m.charId));
+  function trackMember(m: LineupMember): LineupMemberTrack {
     const own = active ? owned.get(m.charId) ?? null : null;
-    const status: LineupMemberTrackStatus = active ? memberStatusOf(own, m.elite) : "missing";
+    const status = memberStatusOf(own, m.elite);
     const offer = active ? shop.get(m.charId) ?? null : null;
-    const inShop = Boolean(active && !banned && status !== "done" && offer);
-    if (inShop) shopHitIds.add(m.charId);
-    members[m.charId] = {
+    return {
       charId: m.charId,
       status,
       owned: own,
-      inShop,
+      inShop: Boolean(offer && !bannedCharIds?.has(m.charId) && status !== "done"),
       shop: offer,
     };
-    if (!banned) {
+  }
+
+  for (const m of preset.members) {
+    const track = trackMember(m);
+    members[m.charId] = track;
+    if (track.inShop) shopHitIds.add(m.charId);
+    if (!bannedCharIds?.has(m.charId)) {
       totalCount += 1;
-      if (status === "done") doneCount += 1;
+      if (track.status === "done") doneCount += 1;
     }
+  }
+
+  for (const m of preset.transitMembers) {
+    const track = trackMember(m);
+    transit[m.charId] = track;
+    if (track.inShop) transitShopHitCount += 1;
   }
 
   const groups: LineupGroupTrack[] = preset.memberGroups.map((g) => {
@@ -1052,8 +1071,10 @@ export function trackLineupProgress(
     active,
     members,
     groups,
+    transit,
     doneCount,
     totalCount,
     shopHitCount: shopHitIds.size,
+    transitShopHitCount,
   };
 }

@@ -54,6 +54,7 @@ const DEMO_LINEUPS: LineupPreset[] = [
       { charId: "char_1045_svash2" },
     ],
     memberGroups: [],
+    transitMembers: [],
     ceilingRules: [
       {
         id: "ceil_kjerag",
@@ -92,6 +93,7 @@ const DEMO_LINEUPS: LineupPreset[] = [
         members: [{ charId: "char_4222_taraxa" }, { charId: "char_325_bison" }],
       },
     ],
+    transitMembers: [],
     ceilingRules: [],
     ceilingCombine: "sum",
     bandIds: ["band_yan", "band_yan2"],
@@ -115,6 +117,7 @@ const DEMO_LINEUPS: LineupPreset[] = [
       { charId: "char_1023_ghost2" },
     ],
     memberGroups: [],
+    transitMembers: [],
     ceilingRules: [],
     ceilingCombine: "sum",
     bandIds: ["band_egir", "band_clementia"],
@@ -138,6 +141,7 @@ const DEMO_LINEUPS: LineupPreset[] = [
       { charId: "char_1034_jesca2" },
     ],
     memberGroups: [],
+    transitMembers: [],
     ceilingRules: [],
     ceilingCombine: "sum",
     bandIds: ["band_victoria"],

@@ -5788,6 +5788,30 @@ const activeLineupProgress = computed<LineupProgress | null>(() => {
   });
 });
 
+const activeLineupMemberRows = computed(() => {
+  const preset = activeLineup.value?.preset;
+  const progress = activeLineupProgress.value;
+  if (!preset || !progress) return [];
+  return [
+    {
+      label: "干员",
+      members: preset.members,
+      groups: preset.memberGroups,
+      tracks: progress.members,
+      shopHitCount: progress.shopHitCount,
+      completion: progress.active ? `${progress.doneCount}/${progress.totalCount}` : "",
+    },
+    {
+      label: "道中",
+      members: preset.transitMembers,
+      groups: [],
+      tracks: progress.transit,
+      shopHitCount: progress.transitShopHitCount,
+      completion: "",
+    },
+  ].filter((row) => row.members.length || row.groups.length);
+});
+
 /**
  * OBS 直播页控制通道（ADR-0228）：只暴露六张实况卡片的折叠状态，给独立的直播中控台用。
  * 只改本页的 `liveShut` 视图状态，不写配置、不落盘；`shut()` 的默认值仍按原口径。
@@ -6311,47 +6335,27 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 </div>
               </div>
 
-              <!-- 阵容干员需求（含场上 / 备战区追牌与当前备战商店高亮，ADR-0247 §3） -->
-              <div
-                v-if="
-                  activeLineup.preset.members.length ||
-                  activeLineup.preset.memberGroups.length
-                "
-                class="lu-sec"
-              >
+              <!-- 最终阵容与道中抓卡分行追踪（ADR-0247 §3、ADR-0248） -->
+              <div v-for="row in activeLineupMemberRows" :key="row.label" class="lu-sec">
                 <span class="lu-sub-col">
-                  <span class="lu-sub">干员</span>
-                  <span v-if="activeLineupProgress?.active" class="lu-prog">
-                    {{ activeLineupProgress.doneCount }}/{{ activeLineupProgress.totalCount }}
-                  </span>
-                  <span
-                    v-if="activeLineupProgress && activeLineupProgress.shopHitCount > 0"
-                    class="lu-shop-pill"
-                  >
-                    店 {{ activeLineupProgress.shopHitCount }}
-                  </span>
+                  <span class="lu-sub">{{ row.label }}</span>
+                  <span v-if="row.completion" class="lu-prog">{{ row.completion }}</span>
+                  <span v-if="row.shopHitCount" class="lu-shop-pill">店 {{ row.shopHitCount }}</span>
                 </span>
                 <div class="lu-ops">
                   <span
-                    v-for="m in activeLineup.preset.members"
+                    v-for="m in row.members"
                     :key="m.charId"
                     class="lu-op"
                     :class="{
                       elite: m.elite,
                       req: m.required,
                       banned: isLiveCharBanned(m.charId),
-                      owned: activeLineupProgress?.members[m.charId]?.status === 'done',
-                      partial: activeLineupProgress?.members[m.charId]?.status === 'partial',
-                      'in-shop': activeLineupProgress?.members[m.charId]?.inShop,
+                      owned: row.tracks[m.charId]?.status === 'done',
+                      partial: row.tracks[m.charId]?.status === 'partial',
+                      'in-shop': row.tracks[m.charId]?.inShop,
                     }"
-                    :title="
-                      lineupCharTipOf(
-                        m.charId,
-                        m.required,
-                        m.elite,
-                        activeLineupProgress?.members[m.charId],
-                      )
-                    "
+                    :title="lineupCharTipOf(m.charId, m.required, m.elite, row.tracks[m.charId])"
                   >
                     <span class="lu-op-face">
                       <img
@@ -6366,29 +6370,16 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       }}</span>
                     </span>
                     <span class="lu-op-name">{{ lineupCharNameOf(m.charId) }}</span>
-                    <i v-if="activeLineupProgress?.members[m.charId]?.inShop" class="lu-tag shop">
-                      店
-                    </i>
+                    <i v-if="row.tracks[m.charId]?.inShop" class="lu-tag shop">店</i>
+                    <i v-if="row.tracks[m.charId]?.status === 'done'" class="lu-tag done">✓</i>
                     <i
-                      v-if="activeLineupProgress?.members[m.charId]?.status === 'done'"
-                      class="lu-tag done"
-                    >
-                      ✓
-                    </i>
-                    <i
-                      v-else-if="
-                        activeLineupProgress?.members[m.charId]?.status === 'partial' &&
-                        activeLineupProgress.members[m.charId]?.owned
-                      "
+                      v-else-if="row.tracks[m.charId]?.status === 'partial' && row.tracks[m.charId]?.owned"
                       class="lu-tag part"
                     >
-                      ×{{ activeLineupProgress.members[m.charId]!.owned!.normal }}
+                      ×{{ row.tracks[m.charId]!.owned!.normal }}
                     </i>
                     <i
-                      v-if="
-                        m.required &&
-                        activeLineupProgress?.members[m.charId]?.status !== 'done'
-                      "
+                      v-if="m.required && row.tracks[m.charId]?.status !== 'done'"
                       class="lu-tag req"
                     >
                       必
@@ -6397,7 +6388,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                   </span>
 
                   <span
-                    v-for="(mg, gi) in activeLineup.preset.memberGroups"
+                    v-for="(mg, gi) in row.groups"
                     :key="`lmg-${gi}`"
                     class="lu-mgroup"
                     :class="{ done: activeLineupProgress?.groups[gi]?.done }"
