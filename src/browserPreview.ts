@@ -2,7 +2,7 @@ import type { HudState, ObsStatus, RouteOverlayState, SelfCheck } from "./api";
 import { groupChess, isChessRowBannedByBonds } from "./chessDex";
 import type { HudRun } from "./hudModel";
 import { normalizeLineupPresets, type LineupPreset } from "./lineupModel";
-import type { LiveRounds, NetBannedUnit, NetState } from "./liveRounds";
+import type { LiveRounds, NetBannedUnit, NetState, Records } from "./liveRounds";
 import type { Config } from "./types";
 import type { ChessesFile } from "@kit/dataTypes";
 
@@ -42,6 +42,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     requiredBonds: ["siracusaShip"],
     requireBannedBonds: [],
     requireBannedChars: [],
+    avoidBossIds: [],
+    avoidEnemyTypes: [],
     bondGroups: [],
     members: [
       { charId: "char_1038_whitw2", required: true, elite: true },
@@ -74,6 +76,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     requiredBonds: ["yanShip"],
     requireBannedBonds: ["kazimierzShip"],
     requireBannedChars: [],
+    avoidBossIds: [],
+    avoidEnemyTypes: ["REFLECTION"],
     bondGroups: [{ need: 1, bondIds: ["raidShip", "preciShip"] }],
     members: [
       { charId: "char_1040_blaze2", required: true, elite: true },
@@ -101,6 +105,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     requiredBonds: ["egirShip"],
     requireBannedBonds: [],
     requireBannedChars: [],
+    avoidBossIds: [],
+    avoidEnemyTypes: [],
     bondGroups: [],
     members: [
       { charId: "char_1012_skadi2", required: true, elite: true },
@@ -122,6 +128,8 @@ const DEMO_LINEUPS: LineupPreset[] = [
     requiredBonds: ["victoriaShip"],
     requireBannedBonds: [],
     requireBannedChars: [],
+    avoidBossIds: [],
+    avoidEnemyTypes: [],
     bondGroups: [],
     members: [
       { charId: "char_1019_siege2", required: true, elite: true },
@@ -261,19 +269,25 @@ function broadcast(event: string, payload: unknown): void {
 }
 
 let cachedDemoBannedUnits: NetBannedUnit[] | null = null;
-let pendingDemoBannedUnits: Promise<NetBannedUnit[]> | null = null;
+let cachedDemoRecords: Records | null = null;
+let pendingDemoData: Promise<{ bannedUnits: NetBannedUnit[]; records: Records | null }> | null = null;
 
-async function resolveDemoBannedUnits(): Promise<NetBannedUnit[]> {
-  if (cachedDemoBannedUnits) return cachedDemoBannedUnits;
-  if (!pendingDemoBannedUnits) {
-    pendingDemoBannedUnits = (async () => {
+async function resolveDemoPreviewData(): Promise<{
+  bannedUnits: NetBannedUnit[];
+  records: Records | null;
+}> {
+  if (cachedDemoBannedUnits) {
+    return { bannedUnits: cachedDemoBannedUnits, records: cachedDemoRecords };
+  }
+  if (!pendingDemoData) {
+    pendingDemoData = (async () => {
       const fallback: NetBannedUnit[] = [
         { bondId: "kjeragShip", chessIdentifiers: [9001] },
         { bondId: "victoriaShip", chessIdentifiers: [9002] },
       ];
       try {
         const res = await fetch("/data/autochess_chesses.json");
-        if (!res.ok) return fallback;
+        if (!res.ok) return { bannedUnits: fallback, records: null };
         const file = (await res.json()) as ChessesFile;
         const rows = groupChess(file.charChesses ?? []);
         const bannedSet = new Set<string>(DEMO_BANNED_BONDS);
@@ -296,20 +310,95 @@ async function resolveDemoBannedUnits(): Promise<NetBannedUnit[]> {
           if (bondId === "victoriaShip" && !uniq.includes(9002)) uniq.push(9002);
           out.push({ bondId, chessIdentifiers: uniq });
         }
+
+        // 构造演示用的我方场上 / 备战区棋子与 R4 当前备战商店货位（展示 ADR-0247 追牌与商店高亮）
+        const findPiece = (charId: string, golden: boolean) =>
+          (file.charChesses ?? []).find((c) => c.charId === charId && Boolean(c.isGolden) === golden) ??
+          (file.charChesses ?? []).find((c) => c.charId === charId) ??
+          null;
+        const vigil = findPiece("char_427_vigil", false); // 伺夜：已上阵 -> done ✓
+        const lisa = findPiece("char_358_lisa", false); // 铃兰：在备战区 -> done ✓
+        const judge = findPiece("char_4065_judge", false); // 斥罪：初始态已持有，目标精锐 -> partial ×1 + 商店在售 -> 店
+        const lappland = findPiece("char_1038_whitw2", false); // 荒芜拉普兰德：未持有，商店在售 -> 店
+        const demetr = findPiece("char_4037_demetr", false); // 贝洛内：商店已买走（演示扣槽）
+
+        const demoChess = [
+          vigil ? { id: vigil.chessId, pos: 262152, posKnown: true, kind: 0, inst: 101 } : null,
+          lisa ? { id: lisa.chessId, pos: -1, posKnown: true, kind: 0, inst: 102 } : null,
+          judge ? { id: judge.chessId, pos: 262153, posKnown: true, kind: 0, inst: 103 } : null,
+        ].filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+        const demoGoods = [
+          lappland && typeof lappland.identifier === "number"
+            ? { slot: 0, chess: lappland.identifier, price: 6, frozen: false }
+            : null,
+          judge && typeof judge.identifier === "number"
+            ? { slot: 1, chess: judge.identifier, price: 5, frozen: true }
+            : null,
+          demetr && typeof demetr.identifier === "number"
+            ? { slot: 2, chess: demetr.identifier, price: 5, frozen: false }
+            : null,
+        ].filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+        const demoBuys =
+          demetr && typeof demetr.identifier === "number"
+            ? [{ round: 4, seq: 3, slot: 2, isSpecial: false, chess: demetr.identifier, price: 5 }]
+            : [];
+
+        const records: Records = {
+          selfIndex: 1,
+          players: [
+            {
+              index: 1,
+              name: "预览博士",
+              band: "band_siracusa",
+              hp: 25,
+              shopLv: 4,
+              chess: demoChess,
+              bonds: [],
+              rounds: [{ round: 4, chess: demoChess, bonds: [], shopLv: 4 }],
+              escaped: [],
+              online: true,
+            },
+          ],
+          escapes: [],
+          bounties: [],
+          picks: [],
+          shopRefreshes: demoGoods.length
+            ? [
+                {
+                  round: 4,
+                  seq: 3,
+                  level: 4,
+                  coin: 12,
+                  upgradePrice: 8,
+                  refreshPrice: 2,
+                  goodsType: 0,
+                  freeRefreshCnt: 0,
+                  specialRefresh: false,
+                  goods: demoGoods,
+                },
+              ]
+            : [],
+          shopBuys: demoBuys,
+          shopSells: [],
+        };
+
         cachedDemoBannedUnits = out;
-        return out;
+        cachedDemoRecords = records;
+        return { bannedUnits: out, records };
       } catch {
-        return fallback;
+        return { bannedUnits: fallback, records: null };
       }
     })();
   }
-  return pendingDemoBannedUnits;
+  return pendingDemoData;
 }
 
 async function demoNetState(): Promise<NetState> {
   const custom = (window as unknown as { __SPH_PREVIEW_NET__?: NetState }).__SPH_PREVIEW_NET__;
   if (custom) return custom;
-  const bannedUnits = await resolveDemoBannedUnits();
+  const { bannedUnits } = await resolveDemoPreviewData();
   const nowSec = Math.floor(Date.now() / 1000);
   return {
     running: true,
@@ -354,9 +443,10 @@ async function demoNetState(): Promise<NetState> {
   };
 }
 
-function demoLiveRounds(): LiveRounds {
+async function demoLiveRounds(): Promise<LiveRounds> {
   const custom = (window as unknown as { __SPH_PREVIEW_LIVE__?: LiveRounds }).__SPH_PREVIEW_LIVE__;
   if (custom) return custom;
+  const { records } = await resolveDemoPreviewData();
   return {
     phase: "live",
     running: true,
@@ -404,7 +494,7 @@ function demoLiveRounds(): LiveRounds {
     },
     bounty: null,
     battlefield: "03",
-    records: null,
+    records,
     session: {
       startedAt: Math.floor(Date.now() / 1000) - 180,
       endedAt: 0,
@@ -547,7 +637,7 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
     case "rounds_state":
     case "rounds_start":
     case "rounds_stop":
-      return demoLiveRounds() as T;
+      return (await demoLiveRounds()) as T;
     case "net_state":
     case "net_start":
     case "net_stop":

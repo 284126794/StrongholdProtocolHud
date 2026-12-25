@@ -7259,6 +7259,320 @@ check(
   );
 }
 
+// ── 预设导入导出、首领/特训条件与实况窗追牌商店高亮（ADR-0247）──
+{
+  const {
+    buildLineupOwnedMap,
+    buildLiveShopCharMap,
+    encodeLineupShareCode,
+    evaluateLineup,
+    exportLineupsJson,
+    formatExclusionSummary,
+    formatTriggeredCeiling,
+    LINEUP_SHARE_PREFIX,
+    mergeImportedLineups,
+    normalizeLineupPresets,
+    parseLineupsImport,
+    trackLineupProgress,
+  } = lineupModelKernel;
+  const { createChessResolver } = chessIdentityKernel;
+
+  // 1) 导入 / 导出：JSON 信封、SPH-LU1 分享码（含中文与换行空白）、合并去重、覆盖与坏输入拦截
+  const basePresets = normalizeLineupPresets([
+    {
+      id: "lu_a",
+      name: "叙谢双核",
+      tier: "T0",
+      requiredBonds: ["siracusaShip"],
+      requireBannedBonds: ["kazimierzShip"],
+      avoidBossIds: ["boss_3"],
+      avoidEnemyTypes: ["REFLECTION"],
+      ceilingRules: [
+        { id: "c1", bondIds: ["kjeragShip"], charIds: [], enemyTypes: ["FLY"], match: "all", drop: 2, note: "缺谢遇飞降2" },
+      ],
+      ceilingCombine: "max",
+      notes: "1-4 稳血\n5 本搜核心",
+    },
+  ]);
+  const jsonText = exportLineupsJson(basePresets);
+  const shareCode = encodeLineupShareCode(basePresets);
+  const fromJson = parseLineupsImport(jsonText);
+  const fromShareWrapped = parseLineupsImport(`${shareCode.slice(0, 24)}\n  ${shareCode.slice(24)} `);
+  const fromSingleObj = parseLineupsImport(JSON.stringify({ id: "lu_a", name: "单套导入", tier: "T2" }));
+  const bad1 = parseLineupsImport("not json");
+  const bad2 = parseLineupsImport(`${LINEUP_SHARE_PREFIX}!!!invalid!!!`);
+  const bad3 = parseLineupsImport("{}");
+  const merged = mergeImportedLineups(basePresets, fromSingleObj.ok ? fromSingleObj.lineups : [], "merge");
+  const replaced = mergeImportedLineups(basePresets, fromSingleObj.ok ? fromSingleObj.lineups : [], "replace");
+  check(
+    "预设导入导出纯内核（ADR-0247 §1）：JSON / 分享码无损往返，合并保留旧项并去重 ID，坏输入返回错误",
+    shareCode.startsWith(LINEUP_SHARE_PREFIX) &&
+      fromJson.ok &&
+      fromJson.lineups.length === 1 &&
+      fromJson.lineups[0].avoidBossIds.join(",") === "boss_3" &&
+      fromJson.lineups[0].avoidEnemyTypes.join(",") === "REFLECTION" &&
+      fromJson.lineups[0].ceilingRules[0].enemyTypes?.join(",") === "FLY" &&
+      fromShareWrapped.ok &&
+      fromShareWrapped.lineups[0].name === "叙谢双核" &&
+      fromShareWrapped.lineups[0].notes === "1-4 稳血\n5 本搜核心" &&
+      fromSingleObj.ok &&
+      !bad1.ok &&
+      !bad2.ok &&
+      !bad3.ok &&
+      merged.length === 2 &&
+      merged[0].id === "lu_a" &&
+      merged[1].id === "lu_a_2" &&
+      replaced.length === 1 &&
+      replaced[0].name === "单套导入",
+    JSON.stringify({ shareOk: fromShareWrapped.ok, merged: merged.map((x) => x.id) }),
+  );
+
+  // 2) 首领与 3 类特训条件：忌遇排除 + 上限规则 or/and（含 bossIds + enemyTypes）
+  const [envExcludePreset, envCeilOrPreset, envCeilAndPreset] = normalizeLineupPresets([
+    {
+      id: "avoid_test",
+      name: "避反伤与胄",
+      tier: "T0",
+      requiredBonds: ["yanShip"],
+      avoidBossIds: ["boss_1"],
+      avoidEnemyTypes: ["REFLECTION"],
+    },
+    {
+      id: "ceil_env_or",
+      name: "遇飞或遇胄降1",
+      tier: "T0",
+      ceilingRules: [
+        { id: "r1", bondIds: [], charIds: [], bossIds: ["boss_1"], enemyTypes: ["FLY"], match: "any", drop: 1 },
+      ],
+    },
+    {
+      id: "ceil_env_and",
+      name: "同遇飞且反伤且胄降2",
+      tier: "T0",
+      ceilingRules: [
+        { id: "r1", bondIds: [], charIds: [], bossIds: ["boss_1", "boss_2"], enemyTypes: ["FLY", "REFLECTION"], match: "all", drop: 2 },
+      ],
+    },
+  ]);
+  const envLook = {
+    bondName: (id) => id,
+    charName: (id) => id,
+    bossName: (id) => ({ boss_1: "假想敌：胄", boss_2: "二号首领" }[id] ?? id),
+    enemyTypeName: (t) => ({ FLY: "飞行", REFLECTION: "反伤", TIMES: "频次" }[t] ?? t),
+  };
+  const evAvoidHit = evaluateLineup(envExcludePreset, {
+    bannedBonds: ["kjeragShip"],
+    bannedCharIds: new Set(),
+    bossId: "boss_1",
+    enemyTypes: ["FLY", "REFLECTION", "TIMES"],
+  });
+  const evAvoidClear = evaluateLineup(envExcludePreset, {
+    bannedBonds: ["kjeragShip"],
+    bannedCharIds: new Set(),
+    bossId: "boss_2",
+    enemyTypes: ["FLY", "TIMES"],
+  });
+  const evCeilOr = evaluateLineup(envCeilOrPreset, {
+    bannedBonds: [],
+    bannedCharIds: new Set(),
+    bossId: "boss_1",
+    enemyTypes: ["FLY"],
+  });
+  const evCeilAndMiss = evaluateLineup(envCeilAndPreset, {
+    bannedBonds: [],
+    bannedCharIds: new Set(),
+    bossId: "boss_1",
+    enemyTypes: ["FLY", "TIMES"], // 缺反伤 -> 不触发
+  });
+  const evCeilAndHit = evaluateLineup(envCeilAndPreset, {
+    bannedBonds: [],
+    bannedCharIds: new Set(),
+    bossId: "boss_2", // 命中 bossIds 之一 + 齐遇 FLY & REFLECTION -> 触发降2档
+    enemyTypes: ["FLY", "REFLECTION", "TIMES"],
+  });
+  check(
+    "阵容首领与 3 类特训条件（ADR-0247 §2）：忌遇首领/特训排除与上限规则 any/all 判定正确",
+    evAvoidHit.excluded &&
+      formatExclusionSummary(evAvoidHit, envLook) === "忌首领 假想敌：胄 · 忌特训 反伤" &&
+      !evAvoidClear.excluded &&
+      evCeilOr.totalDrop === 1 &&
+      evCeilAndMiss.totalDrop === 0 &&
+      evCeilAndHit.totalDrop === 2 &&
+      formatTriggeredCeiling(evCeilAndHit.triggeredCeilings[0], envLook) === "同遇 二号首领+飞行+反伤（-2档）",
+    JSON.stringify({
+      avoid: formatExclusionSummary(evAvoidHit, envLook),
+      andHit: evCeilAndHit.triggeredCeilings[0]
+        ? formatTriggeredCeiling(evCeilAndHit.triggeredCeilings[0], envLook)
+        : null,
+    }),
+  );
+
+  // 3) 实况窗追牌与备战商店高亮：场上/备战区持有、初始待精锐、任选组达标、扣除已买槽位、非备战不误亮
+  const mkPiece = (chessId, identifier, charId, charName, isGolden) => ({
+    chessId,
+    identifier,
+    tier: 5,
+    isGolden,
+    charId,
+    charName,
+    status: { evolvePhase: "PHASE_2", charLevel: 50, skillLevel: 7, favorPoint: 0, equipLevel: 0 },
+    upgradeChessId: null,
+    upgradeNum: 3,
+    bondIds: ["siracusaShip"],
+    bondNames: ["叙拉古"],
+    garrisonIds: [],
+    chessType: "NORMAL",
+    defaultUniEquipId: null,
+    shopLevelSortId: 1,
+    isHidden: false,
+    isDiy: false,
+    defaultSkillIndex: 0,
+    backupCharId: null,
+    backupCharName: null,
+    backupCharPotRank: null,
+  });
+  const trackResolver = createChessResolver({
+    charChesses: [
+      mkPiece("ch_lapp_n", 10, "char_lapp", "荒芜拉普兰德", false),
+      mkPiece("ch_lapp_g", 11, "char_lapp", "荒芜拉普兰德", true),
+      mkPiece("ch_judge_n", 12, "char_judge", "斥罪", false),
+      mkPiece("ch_lisa_n", 13, "char_lisa", "铃兰", false),
+      mkPiece("ch_vigil_n", 14, "char_vigil", "伺夜", false),
+      mkPiece("ch_alt_n", 15, "char_alt", "备选干员", false),
+    ],
+    trapChesses: [],
+    operators: [],
+    players: [],
+  });
+  const ownedMap = buildLineupOwnedMap(
+    [
+      { id: "ch_lapp_g", pos: 262152, posKnown: true, kind: 0, inst: 1 }, // 已精锐上阵
+      { id: "ch_judge_n", pos: -1, posKnown: true, kind: 0, inst: 2 }, // 备战初始（目标精锐 -> partial）
+      { id: "ch_vigil_n", pos: 262153, posKnown: true, kind: 0, inst: 3 }, // 任选组拿到了 1 人
+      { id: "equip_x", pos: 0, posKnown: true, kind: 1, inst: 99 }, // 装备应被跳过
+    ],
+    1,
+    trackResolver,
+  );
+  const prepShop = buildLiveShopCharMap({
+    refreshes: [
+      {
+        round: 4,
+        seq: 2,
+        level: 4,
+        coin: 10,
+        upgradePrice: 8,
+        refreshPrice: 2,
+        goodsType: 0,
+        freeRefreshCnt: 0,
+        specialRefresh: false,
+        goods: [
+          { slot: 0, chess: 10, price: 6, frozen: false }, // 荒芜拉普兰德（已精锐，不应亮店）
+          { slot: 1, chess: 12, price: 5, frozen: true }, // 斥罪（partial，应亮店！）
+          { slot: 2, chess: 13, price: 5, frozen: false }, // 铃兰（missing，已被买走，不应亮店）
+          { slot: 3, chess: 15, price: 4, frozen: false }, // 备选干员（任选组已够 1/1，不应亮店）
+        ],
+      },
+    ],
+    buys: [{ round: 4, seq: 2, slot: 2, isSpecial: false, chess: 13, price: 5 }],
+    currentRound: 4,
+    state: 3,
+    owner: 1,
+    resolver: trackResolver,
+  });
+  const battleShop = buildLiveShopCharMap({
+    refreshes: [
+      {
+        round: 4,
+        seq: 2,
+        level: 4,
+        coin: 10,
+        upgradePrice: 8,
+        refreshPrice: 2,
+        goodsType: 0,
+        freeRefreshCnt: 0,
+        specialRefresh: false,
+        goods: [{ slot: 1, chess: 12, price: 5, frozen: false }],
+      },
+    ],
+    buys: [],
+    currentRound: 4,
+    state: 4, // 作战阶段：不应亮店
+    owner: 1,
+    resolver: trackResolver,
+  });
+  const [trackPreset] = normalizeLineupPresets([
+    {
+      id: "track_demo",
+      name: "追踪测试",
+      tier: "T0",
+      members: [
+        { charId: "char_lapp", required: true, elite: true },
+        { charId: "char_judge", required: true, elite: true },
+        { charId: "char_lisa" },
+      ],
+      memberGroups: [
+        { need: 1, required: true, members: [{ charId: "char_vigil" }, { charId: "char_alt" }] },
+      ],
+    },
+  ]);
+  const prog = trackLineupProgress(trackPreset, {
+    owned: ownedMap,
+    shop: prepShop,
+    bannedCharIds: null,
+    active: true,
+  });
+  check(
+    "实况窗追牌与备战商店高亮纯内核（ADR-0247 §3）：精锐完成/初始待精/任选组达标、扣已买槽位、作战期不亮店",
+    ownedMap.get("char_lapp")?.elite === 1 &&
+      ownedMap.get("char_lapp")?.field === 1 &&
+      ownedMap.get("char_judge")?.bench === 1 &&
+      !prepShop.has("char_lisa") &&
+      battleShop.size === 0 &&
+      prog.members.char_lapp.status === "done" &&
+      !prog.members.char_lapp.inShop &&
+      prog.members.char_judge.status === "partial" &&
+      prog.members.char_judge.inShop &&
+      prog.members.char_judge.shop?.frozen === true &&
+      prog.members.char_lisa.status === "missing" &&
+      !prog.members.char_lisa.inShop &&
+      prog.groups[0].done === true &&
+      !prog.groups[0].members.char_alt.inShop &&
+      prog.doneCount === 2 &&
+      prog.totalCount === 4 &&
+      prog.shopHitCount === 1,
+    JSON.stringify({
+      done: `${prog.doneCount}/${prog.totalCount}`,
+      shopHits: prog.shopHitCount,
+      judge: prog.members.char_judge,
+    }),
+  );
+
+  // 4) UI 接线与 ADR-0063 边界
+  const adr0247 = read("docs/adr", "0247-lineup-transfer-boss-enemy-and-live-tracking.md");
+  const lineupTabSrc = read("src", "components", "LineupTab.vue");
+  const lineupTabTpl = lineupTabSrc
+    .slice(lineupTabSrc.indexOf("<template>"), lineupTabSrc.indexOf("<style"))
+    .replace(/<!--[\s\S]*?-->/g, "");
+  check(
+    "导入导出 / 首领特训 / 追牌高亮接线与 ADR-0063 边界（ADR-0247）",
+    /buildLineupOwnedMap/.test(hudSrc) &&
+      /buildLiveShopCharMap/.test(hudSrc) &&
+      /trackLineupProgress/.test(hudSrc) &&
+      /mergeImportedLineups/.test(hudSrc) &&
+      /导入 \/ 导出/.test(hudSrc) &&
+      /class="lu-tag shop"/.test(hudSrc) &&
+      /class="lu-tag done"/.test(hudSrc) &&
+      /class="lu-shop-pill"/.test(hudSrc) &&
+      /忌遇首领 \/ 特训（命中即排除）/.test(lineupTabTpl) &&
+      /下载 JSON/.test(lineupTabTpl) &&
+      /复制分享码/.test(lineupTabTpl) &&
+      /追加合并/.test(lineupTabTpl) &&
+      !/点一下|点击|抓包 300|ADR-0247/.test(lineupTabTpl) &&
+      /ADR-0247/.test(adr0247),
+  );
+}
+
 // ── 报告 ──
 
 console.log("=== 卫戍 HUD（独立仓）验证 ===");

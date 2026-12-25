@@ -16,9 +16,12 @@ import { filterChessRows, groupChess, TIER_ROMAN, type ChessCharRow } from "../c
 import {
   autoLineupName,
   createEmptyLineupPreset,
+  encodeLineupShareCode,
+  exportLineupsJson,
   formatExclusionSummary,
   formatTriggeredCeiling,
   LINEUP_TIERS,
+  parseLineupsImport,
   type EvaluatedLineup,
   type LineupCeilingCombine,
   type LineupCeilingMatch,
@@ -27,8 +30,15 @@ import {
   type LineupPreset,
   type LineupTier,
 } from "../lineupModel";
+import type { EnemyTypeOption } from "../hudModel";
 import BandIcon from "./BandIcon.vue";
 import HudIcon from "./HudIcon.vue";
+
+export interface LineupBossOption {
+  bossId: string;
+  enemyId: string;
+  name: string;
+}
 
 const props = defineProps<{
   lineups: readonly LineupPreset[];
@@ -36,9 +46,14 @@ const props = defineProps<{
   banReady: boolean;
   bannedBonds: readonly string[];
   bannedCharIds: ReadonlySet<string> | null;
+  liveBossId?: string | null;
+  liveEnemyTypes?: readonly string[];
   bonds: readonly Bond[];
   chesses: ChessesFile | null;
   bands: readonly Band[];
+  bossOptions?: readonly LineupBossOption[];
+  enemyTypeOptions?: readonly EnemyTypeOption[];
+  transferOpen?: boolean;
   /** 父级工具栏控制的编辑草稿（null = 列表态） */
   draft: LineupPreset | null;
 }>();
@@ -51,6 +66,8 @@ const emit = defineEmits<{
   remove: [id: string];
   save: [preset: LineupPreset];
   cancel: [];
+  closeTransfer: [];
+  importLineups: [lineups: LineupPreset[], mode: "merge" | "replace"];
 }>();
 
 const badAvatars = ref<Set<string>>(new Set());
@@ -78,6 +95,26 @@ const bondMap = computed(() => new Map(props.bonds.map((b) => [b.bondId, b])));
 const chessRows = computed(() => groupChess(props.chesses?.charChesses ?? []));
 const charMap = computed(() => new Map(chessRows.value.map((r) => [r.charId, r])));
 const bandMap = computed(() => new Map(props.bands.map((b) => [b.bandId, b])));
+const bossOptList = computed(() => props.bossOptions ?? []);
+const enemyTypeOptList = computed(() => props.enemyTypeOptions ?? []);
+const bossNameMap = computed(() => new Map(bossOptList.value.map((b) => [b.bossId, b.name])));
+const enemyTypeMap = computed(() => new Map(enemyTypeOptList.value.map((t) => [t.type, t])));
+
+function bossNameOf(bossId: string): string {
+  return bossNameMap.value.get(bossId) ?? bossId;
+}
+
+function enemyTypeNameOf(type: string): string {
+  return enemyTypeMap.value.get(type)?.short ?? type;
+}
+
+function isBossLive(bossId: string): boolean {
+  return Boolean(props.liveBossId && props.liveBossId === bossId);
+}
+
+function isEnemyTypeLive(type: string): boolean {
+  return Boolean(props.liveEnemyTypes?.includes(type));
+}
 
 function bondNameOf(bondId: string): string {
   return bondMap.value.get(bondId)?.name ?? bondId;
@@ -126,17 +163,166 @@ function exclusionOf(ev: EvaluatedLineup): string {
   return formatExclusionSummary(ev, {
     bondName: bondNameOf,
     charName: charNameOf,
+    bossName: bossNameOf,
+    enemyTypeName: enemyTypeNameOf,
   });
 }
 
 function ceilingTriggerText(ev: EvaluatedLineup): string {
   const text = ev.triggeredCeilings
-    .map((tc) => formatTriggeredCeiling(tc, { bondName: bondNameOf, charName: charNameOf }))
+    .map((tc) =>
+      formatTriggeredCeiling(tc, {
+        bondName: bondNameOf,
+        charName: charNameOf,
+        bossName: bossNameOf,
+        enemyTypeName: enemyTypeNameOf,
+      }),
+    )
     .join("；");
   if (ev.triggeredCeilings.length > 1 && ev.preset.ceilingCombine === "max") {
     return `${text}（不叠加共 -${ev.totalDrop}档）`;
   }
   return text;
+}
+
+function ceilingRuleSummary(r: LineupCeilingRule): string {
+  const missing = [...r.bondIds.map(bondNameOf), ...r.charIds.map(charNameOf)];
+  const encountered = [
+    ...(r.bossIds ?? []).map(bossNameOf),
+    ...(r.enemyTypes ?? []).map(enemyTypeNameOf),
+  ];
+  const isAll = r.match === "all";
+  const segs: string[] = [];
+  if (missing.length) {
+    const allMulti = isAll && missing.length > 1;
+    segs.push(`${allMulti ? "同缺" : "任缺"} ${missing.join(allMulti ? " + " : " / ")}`);
+  }
+  if (encountered.length) {
+    const allMulti = isAll && encountered.length > 1;
+    segs.push(`${allMulti ? "同遇" : "遇"} ${encountered.join(allMulti ? " + " : " / ")}`);
+  }
+  const head = `${segs.join(" · ")} → -${r.drop}档`;
+  return r.note ? `${head}（${r.note}）` : head;
+}
+
+// ── 预设导入 / 导出与单套分享（ADR-0247 §1） ──
+const importText = ref("");
+const transferNotice = ref("");
+const confirmReplaceImport = ref(false);
+const copiedShareId = ref<string | null>(null);
+const fileInputRef = ref<HTMLInputElement | null>(null);
+
+const parsedImport = computed(() => {
+  if (!importText.value.trim()) return null;
+  return parseLineupsImport(importText.value);
+});
+
+watch(importText, () => {
+  confirmReplaceImport.value = false;
+});
+
+watch(
+  () => props.transferOpen,
+  (open) => {
+    if (!open) {
+      confirmReplaceImport.value = false;
+      transferNotice.value = "";
+    }
+  },
+);
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function flashTransferNotice(msg: string) {
+  transferNotice.value = msg;
+  window.setTimeout(() => {
+    if (transferNotice.value === msg) transferNotice.value = "";
+  }, 2200);
+}
+
+async function shareSinglePreset(preset: LineupPreset) {
+  const ok = await copyText(encodeLineupShareCode([preset]));
+  if (!ok) {
+    flashTransferNotice("复制失败");
+    return;
+  }
+  copiedShareId.value = preset.id;
+  window.setTimeout(() => {
+    if (copiedShareId.value === preset.id) copiedShareId.value = null;
+  }, 1500);
+}
+
+async function copyAllJson() {
+  if (!props.lineups.length) return;
+  const ok = await copyText(exportLineupsJson(props.lineups));
+  flashTransferNotice(ok ? `已复制 ${props.lineups.length} 套 JSON` : "复制失败");
+}
+
+async function copyAllShareCode() {
+  if (!props.lineups.length) return;
+  const ok = await copyText(encodeLineupShareCode(props.lineups));
+  flashTransferNotice(ok ? `已复制 ${props.lineups.length} 套分享码` : "复制失败");
+}
+
+function downloadAllJson() {
+  if (!props.lineups.length) return;
+  const blob = new Blob([exportLineupsJson(props.lineups)], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "stronghold-lineups.json";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  flashTransferNotice(`已导出 ${props.lineups.length} 套 JSON`);
+}
+
+function triggerFileImport() {
+  fileInputRef.value?.click();
+}
+
+function onImportFileChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  void file.text().then((txt) => {
+    importText.value = txt;
+  });
+}
+
+function applyImport(mode: "merge" | "replace") {
+  const res = parsedImport.value;
+  if (!res || !res.ok) return;
+  if (mode === "replace" && props.lineups.length > 0 && !confirmReplaceImport.value) {
+    confirmReplaceImport.value = true;
+    return;
+  }
+  emit("importLineups", res.lineups, mode);
+  const n = res.lineups.length;
+  importText.value = "";
+  confirmReplaceImport.value = false;
+  flashTransferNotice(mode === "merge" ? `已合并导入 ${n} 套` : `已覆盖导入 ${n} 套`);
 }
 
 function isBondBanned(bondId: string): boolean {
@@ -173,12 +359,30 @@ const opFilterGroup = ref<"" | "tier" | "core" | "add">("");
 
 const bandPickerOpen = ref(false);
 const bandQuery = ref("");
+const ceilingEnvOpenIds = ref<Set<string>>(new Set());
+
+function isCeilingEnvOpen(rule: LineupCeilingRule): boolean {
+  return (
+    ceilingEnvOpenIds.value.has(rule.id) ||
+    Boolean(rule.bossIds?.length || rule.enemyTypes?.length)
+  );
+}
+
+function toggleCeilingEnvOpen(ruleId: string) {
+  const next = new Set(ceilingEnvOpenIds.value);
+  if (next.has(ruleId)) next.delete(ruleId);
+  else next.add(ruleId);
+  ceilingEnvOpenIds.value = next;
+}
 
 watch(
   () => props.draft,
   (d) => {
     if (!d) return;
     form.value = JSON.parse(JSON.stringify(d)) as LineupPreset;
+    if (!Array.isArray(form.value.avoidBossIds)) form.value.avoidBossIds = [];
+    if (!Array.isArray(form.value.avoidEnemyTypes)) form.value.avoidEnemyTypes = [];
+    ceilingEnvOpenIds.value = new Set();
     opTarget.value = { kind: "main" };
     opQuery.value = "";
     opTier.value = 0;
@@ -232,6 +436,18 @@ function toggleRequireBannedBond(bondId: string) {
 
 function removeRequireBannedChar(charId: string) {
   form.value.requireBannedChars = form.value.requireBannedChars.filter((id) => id !== charId);
+}
+
+function toggleAvoidBoss(bossId: string) {
+  const idx = form.value.avoidBossIds.indexOf(bossId);
+  if (idx >= 0) form.value.avoidBossIds.splice(idx, 1);
+  else form.value.avoidBossIds.push(bossId);
+}
+
+function toggleAvoidEnemyType(type: string) {
+  const idx = form.value.avoidEnemyTypes.indexOf(type);
+  if (idx >= 0) form.value.avoidEnemyTypes.splice(idx, 1);
+  else form.value.avoidEnemyTypes.push(type);
 }
 
 // ── 盟约任选组 ──
@@ -336,6 +552,24 @@ function toggleCeilingBond(index: number, bondId: string) {
   const at = r.bondIds.indexOf(bondId);
   if (at >= 0) r.bondIds.splice(at, 1);
   else r.bondIds.push(bondId);
+}
+
+function toggleCeilingBoss(index: number, bossId: string) {
+  const r = form.value.ceilingRules[index];
+  if (!r) return;
+  if (!r.bossIds) r.bossIds = [];
+  const at = r.bossIds.indexOf(bossId);
+  if (at >= 0) r.bossIds.splice(at, 1);
+  else r.bossIds.push(bossId);
+}
+
+function toggleCeilingEnemyType(index: number, type: string) {
+  const r = form.value.ceilingRules[index];
+  if (!r) return;
+  if (!r.enemyTypes) r.enemyTypes = [];
+  const at = r.enemyTypes.indexOf(type);
+  if (at >= 0) r.enemyTypes.splice(at, 1);
+  else r.enemyTypes.push(type);
 }
 
 function removeCeilingChar(index: number, charId: string) {
@@ -476,6 +710,8 @@ function buildNormalizedDraft(): LineupPreset {
     requiredBonds: reqBonds,
     requireBannedBonds: [...new Set(raw.requireBannedBonds)].filter((id) => !reqSet.has(id)),
     requireBannedChars: [...new Set(raw.requireBannedChars)],
+    avoidBossIds: [...new Set(raw.avoidBossIds ?? [])],
+    avoidEnemyTypes: [...new Set(raw.avoidEnemyTypes ?? [])],
     bondGroups: raw.bondGroups
       .filter((g) => g.bondIds.length > 0)
       .map((g) => ({
@@ -490,15 +726,27 @@ function buildNormalizedDraft(): LineupPreset {
         members: g.members.map((m) => (m.elite ? { charId: m.charId, elite: true } : { charId: m.charId })),
       })),
     ceilingRules: raw.ceilingRules
-      .filter((r) => r.bondIds.length > 0 || r.charIds.length > 0)
-      .map((r) => ({
-        id: r.id,
-        bondIds: [...new Set(r.bondIds)],
-        charIds: [...new Set(r.charIds)],
-        match: r.match === "all" ? "all" : "any",
-        drop: Math.min(4, Math.max(1, r.drop)),
-        ...(r.note?.trim() ? { note: r.note.trim() } : {}),
-      })),
+      .filter(
+        (r) =>
+          r.bondIds.length > 0 ||
+          r.charIds.length > 0 ||
+          (r.bossIds?.length ?? 0) > 0 ||
+          (r.enemyTypes?.length ?? 0) > 0,
+      )
+      .map((r) => {
+        const bossIds = [...new Set(r.bossIds ?? [])];
+        const enemyTypes = [...new Set(r.enemyTypes ?? [])];
+        return {
+          id: r.id,
+          bondIds: [...new Set(r.bondIds)],
+          charIds: [...new Set(r.charIds)],
+          ...(bossIds.length ? { bossIds } : {}),
+          ...(enemyTypes.length ? { enemyTypes } : {}),
+          match: r.match === "all" ? "all" : "any",
+          drop: Math.min(4, Math.max(1, r.drop)),
+          ...(r.note?.trim() ? { note: r.note.trim() } : {}),
+        };
+      }),
     ceilingCombine: raw.ceilingCombine === "max" ? "max" : "sum",
     bandIds: [...new Set(raw.bandIds)],
     notes: raw.notes.trim(),
@@ -516,6 +764,95 @@ defineExpose({ submitSave });
   <div class="lt-root">
     <!-- ── 列表态 ── -->
     <template v-if="!draft">
+      <!-- 导入 / 导出面板（ADR-0247 §1） -->
+      <section v-if="transferOpen" class="lt-transfer">
+        <div class="lt-sec-head">
+          <span class="lt-label">导出预设</span>
+          <span class="lt-count">{{ lineups.length }} 套</span>
+          <span class="grow" />
+          <button
+            type="button"
+            class="lt-mini-btn"
+            :disabled="!lineups.length"
+            @click="downloadAllJson"
+          >
+            下载 JSON
+          </button>
+          <button
+            type="button"
+            class="lt-mini-btn"
+            :disabled="!lineups.length"
+            @click="copyAllJson"
+          >
+            复制 JSON
+          </button>
+          <button
+            type="button"
+            class="lt-mini-btn"
+            :disabled="!lineups.length"
+            @click="copyAllShareCode"
+          >
+            复制分享码
+          </button>
+          <button type="button" class="lt-del-inline" @click="emit('closeTransfer')">收起</button>
+        </div>
+
+        <div class="lt-sec-head">
+          <span class="lt-label">导入预设</span>
+          <span v-if="parsedImport?.ok" class="lt-import-stat ok">
+            已识别 {{ parsedImport.lineups.length }} 套：{{
+              parsedImport.lineups
+                .slice(0, 3)
+                .map((x) => x.name)
+                .join("、")
+            }}{{ parsedImport.lineups.length > 3 ? "…" : "" }}
+          </span>
+          <span v-else-if="parsedImport && !parsedImport.ok" class="lt-import-stat bad">
+            {{ parsedImport.error }}
+          </span>
+          <span v-else-if="transferNotice" class="lt-import-stat ok">{{ transferNotice }}</span>
+          <span class="grow" />
+          <input
+            ref="fileInputRef"
+            class="lt-file-hidden"
+            type="file"
+            accept=".json,.txt,application/json,text/plain"
+            @change="onImportFileChange"
+          />
+          <button type="button" class="lt-mini-btn" @click="triggerFileImport">选择文件</button>
+        </div>
+
+        <textarea
+          v-model="importText"
+          class="lt-textarea sm"
+          rows="3"
+          placeholder="SPH-LU1:... 或 JSON"
+        />
+
+        <div class="lt-transfer-acts">
+          <button
+            type="button"
+            class="lt-act primary"
+            :disabled="!parsedImport?.ok"
+            @click="applyImport('merge')"
+          >
+            追加合并
+          </button>
+          <button
+            type="button"
+            class="lt-act danger"
+            :class="{ armed: confirmReplaceImport }"
+            :disabled="!parsedImport?.ok"
+            @click="applyImport('replace')"
+          >
+            {{ confirmReplaceImport ? "确认覆盖全部" : "覆盖全部" }}
+          </button>
+          <button v-if="importText" type="button" class="lt-act" @click="importText = ''">
+            清空
+          </button>
+        </div>
+      </section>
+
       <p v-if="!lineups.length" class="lt-empty">还没有预设阵容</p>
 
       <div v-else class="lt-list">
@@ -571,6 +908,9 @@ defineExpose({ submitSave });
                 @click="emit('move', idx, 1)"
               >
                 ↓
+              </button>
+              <button type="button" class="lt-act" @click="shareSinglePreset(p)">
+                {{ copiedShareId === p.id ? "已复制" : "分享" }}
               </button>
               <button type="button" class="lt-act" @click="emit('duplicate', p)">复制</button>
               <button type="button" class="lt-act primary" @click="emit('edit', p)">编辑</button>
@@ -753,6 +1093,38 @@ defineExpose({ submitSave });
             </div>
           </div>
 
+          <!-- 忌遇首领 / 特训（命中即排除） -->
+          <div
+            v-if="p.avoidBossIds.length || p.avoidEnemyTypes.length"
+            class="lt-row"
+          >
+            <span class="lt-k">忌遇</span>
+            <div class="lt-tags">
+              <span
+                v-for="bid in p.avoidBossIds"
+                :key="`ab-${bid}`"
+                class="lt-bond req-ban"
+                :class="{ unmet: isBossLive(bid) }"
+              >
+                首领 · {{ bossNameOf(bid) }}
+              </span>
+              <span
+                v-for="et in p.avoidEnemyTypes"
+                :key="`ae-${et}`"
+                class="lt-bond req-ban"
+                :class="{ unmet: isEnemyTypeLive(et) }"
+              >
+                <HudIcon
+                  v-if="enemyTypeMap.get(et)?.icon"
+                  kind="type"
+                  :name="enemyTypeMap.get(et)!.icon"
+                  :size="13"
+                />
+                {{ enemyTypeNameOf(et) }}
+              </span>
+            </div>
+          </div>
+
           <!-- 上限变化规则摘要 -->
           <div v-if="p.ceilingRules.length" class="lt-row">
             <span class="lt-k">上限</span>
@@ -768,14 +1140,7 @@ defineExpose({ submitSave });
                 :key="r.id"
                 class="lt-ceil-tag"
               >
-                {{ r.match === "all" && r.bondIds.length + r.charIds.length > 1 ? "同缺" : "任缺" }}
-                {{
-                  [
-                    ...r.bondIds.map(bondNameOf),
-                    ...r.charIds.map(charNameOf),
-                  ].join(r.match === "all" ? " + " : " / ")
-                }}
-                → -{{ r.drop }}档<template v-if="r.note">（{{ r.note }}）</template>
+                {{ ceilingRuleSummary(r) }}
               </span>
             </div>
           </div>
@@ -954,6 +1319,57 @@ defineExpose({ submitSave });
           </div>
         </div>
 
+        <!-- 忌遇首领 / 特训（命中即排除，ADR-0247 §2） -->
+        <div
+          v-if="enemyTypeOptList.length || bossOptList.length"
+          class="lt-subcard"
+        >
+          <div class="lt-subcard-head">
+            <span class="lt-sub-title">忌遇首领 / 特训（命中即排除）</span>
+            <span class="lt-count">
+              {{ form.avoidBossIds.length }} 首领 · {{ form.avoidEnemyTypes.length }} 特训
+            </span>
+          </div>
+          <div v-if="enemyTypeOptList.length" class="lt-bond-section">
+            <span class="lt-sub-k">特训</span>
+            <div class="lt-chip-wrap">
+              <button
+                v-for="et in enemyTypeOptList"
+                :key="`aet-${et.type}`"
+                type="button"
+                class="lt-bchip sm"
+                :class="{
+                  'on-ban': form.avoidEnemyTypes.includes(et.type),
+                  banned: isEnemyTypeLive(et.type),
+                }"
+                :title="`${et.name}：${et.description}`"
+                @click="toggleAvoidEnemyType(et.type)"
+              >
+                <HudIcon kind="type" :name="et.icon" :size="13" />
+                {{ et.short }}
+              </button>
+            </div>
+          </div>
+          <div v-if="bossOptList.length" class="lt-bond-section">
+            <span class="lt-sub-k">首领</span>
+            <div class="lt-chip-wrap">
+              <button
+                v-for="bo in bossOptList"
+                :key="`abo-${bo.bossId}`"
+                type="button"
+                class="lt-bchip sm"
+                :class="{
+                  'on-ban': form.avoidBossIds.includes(bo.bossId),
+                  banned: isBossLive(bo.bossId),
+                }"
+                @click="toggleAvoidBoss(bo.bossId)"
+              >
+                {{ bo.name }}
+              </button>
+            </div>
+          </div>
+        </div>
+
         <!-- 盟约任选条件组 -->
         <div
           v-for="(bg, gi) in form.bondGroups"
@@ -1029,7 +1445,7 @@ defineExpose({ submitSave });
           :class="{ active: opTarget.kind === 'ceiling' && opTarget.index === ri }"
         >
           <div class="lt-subcard-head">
-            <span class="lt-sub-title">上限规则 #{{ ri + 1 }}</span>
+            <span class="lt-sub-title">规则 #{{ ri + 1 }}</span>
             <div class="lt-seg sm">
               <button
                 type="button"
@@ -1059,6 +1475,17 @@ defineExpose({ submitSave });
             </span>
             <span class="grow" />
             <button
+              v-if="enemyTypeOptList.length || bossOptList.length"
+              type="button"
+              class="lt-mini-btn"
+              :class="{ on: isCeilingEnvOpen(rule) }"
+              @click="toggleCeilingEnvOpen(rule.id)"
+            >
+              首领/特训<template v-if="(rule.bossIds?.length ?? 0) + (rule.enemyTypes?.length ?? 0) > 0">
+                · {{ (rule.bossIds?.length ?? 0) + (rule.enemyTypes?.length ?? 0) }}
+              </template>
+            </button>
+            <button
               type="button"
               class="lt-mini-btn"
               :class="{ on: opTarget.kind === 'ceiling' && opTarget.index === ri }"
@@ -1069,7 +1496,7 @@ defineExpose({ submitSave });
                     : { kind: 'ceiling', index: ri }
               "
             >
-              {{ opTarget.kind === "ceiling" && opTarget.index === ri ? "选人中" : "选上限干员" }}
+              {{ opTarget.kind === "ceiling" && opTarget.index === ri ? "选人中" : "选干员" }}
             </button>
             <button type="button" class="lt-del-inline" @click="removeCeilingRule(ri)">删除</button>
           </div>
@@ -1085,6 +1512,49 @@ defineExpose({ submitSave });
             >
               {{ b.name }}
             </button>
+          </div>
+
+          <div
+            v-if="isCeilingEnvOpen(rule) && (enemyTypeOptList.length || bossOptList.length)"
+            class="lt-ceil-env"
+          >
+            <div v-if="enemyTypeOptList.length" class="lt-bond-section">
+              <span class="lt-sub-k">特训</span>
+              <div class="lt-chip-wrap">
+                <button
+                  v-for="et in enemyTypeOptList"
+                  :key="`cet-${rule.id}-${et.type}`"
+                  type="button"
+                  class="lt-bchip sm"
+                  :class="{
+                    on: rule.enemyTypes?.includes(et.type),
+                    banned: isEnemyTypeLive(et.type),
+                  }"
+                  @click="toggleCeilingEnemyType(ri, et.type)"
+                >
+                  <HudIcon kind="type" :name="et.icon" :size="13" />
+                  {{ et.short }}
+                </button>
+              </div>
+            </div>
+            <div v-if="bossOptList.length" class="lt-bond-section">
+              <span class="lt-sub-k">首领</span>
+              <div class="lt-chip-wrap">
+                <button
+                  v-for="bo in bossOptList"
+                  :key="`cbo-${rule.id}-${bo.bossId}`"
+                  type="button"
+                  class="lt-bchip sm"
+                  :class="{
+                    on: rule.bossIds?.includes(bo.bossId),
+                    banned: isBossLive(bo.bossId),
+                  }"
+                  @click="toggleCeilingBoss(ri, bo.bossId)"
+                >
+                  {{ bo.name }}
+                </button>
+              </div>
+            </div>
           </div>
 
           <div v-if="rule.charIds.length" class="lt-picked-ops">
@@ -1920,6 +2390,44 @@ defineExpose({ submitSave });
 .lt-edit-op.req-ban {
   border-color: rgba(232, 93, 93, 0.55);
 }
+.lt-transfer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--ia-accent-dim);
+  border-radius: 8px;
+  background: var(--ia-bg-1);
+}
+.lt-file-hidden {
+  display: none;
+}
+.lt-textarea.sm {
+  min-height: 54px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+.lt-transfer-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lt-import-stat {
+  font-size: 11px;
+}
+.lt-import-stat.ok {
+  color: #79d8a9;
+}
+.lt-import-stat.bad {
+  color: #e99a92;
+}
+.lt-ceil-env {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--ia-line-2);
+}
 .lt-bchip.banned {
   border-style: dashed;
 }
@@ -1939,7 +2447,7 @@ defineExpose({ submitSave });
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
   font-size: 11px;
   color: var(--ia-text-2);
 }

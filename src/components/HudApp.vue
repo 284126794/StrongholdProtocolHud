@@ -173,13 +173,19 @@ import BossGlyph from "./BossGlyph.vue";
 import TrophyBadge from "./TrophyBadge.vue";
 import {
   bannedCharIdsFromNet,
+  buildLineupOwnedMap,
+  buildLiveShopCharMap,
   createEmptyLineupPreset,
   formatTriggeredCeiling,
   isLineupBanReady,
+  mergeImportedLineups,
   normalizeLineupPresets,
   recommendLineups,
+  trackLineupProgress,
   type LineupBanContext,
+  type LineupMemberTrack,
   type LineupPreset,
+  type LineupProgress,
 } from "../lineupModel";
 import {
   durationOf,
@@ -5418,9 +5424,39 @@ const lineupBannedCharIds = computed<Set<string> | null>(() => {
   return null;
 });
 
+/** 阵容条件可选的本局最终领袖列表（仅最终领袖，不提前暴露 15 回合隐秘核心，ADR-0247 §2） */
+const lineupBossOptions = computed(() =>
+  (bossDexGroups.value.find((g) => g.key === "boss")?.list ?? []).map((b) => ({
+    bossId: b.bossId,
+    enemyId: b.enemyId,
+    name: b.name,
+  })),
+);
+
+/** 阵容条件可选的 8 类随机特训敌人（不含每局固定的「特异」） */
+const lineupEnemyTypeOptions = computed(() => enemyTypeOptions(acEnemies.value));
+
+const lineupEnemyTypeMap = computed(
+  () => new Map(lineupEnemyTypeOptions.value.map((t) => [t.type, t])),
+);
+
+function lineupEnemyTypeShortOf(type: string): string {
+  return lineupEnemyTypeMap.value.get(type)?.short ?? type;
+}
+
+const liveMatchBossId = computed<string | null>(
+  () => run.value.bossId || netScene.value?.bossId || live.value?.scene?.bossId || null,
+);
+
+const liveMatchEnemyTypes = computed<string[]>(() =>
+  run.value.enemyTypes.length ? run.value.enemyTypes : (netScene.value?.enemyTypes ?? []),
+);
+
 const lineupBanCtx = computed<LineupBanContext>(() => ({
   bannedBonds: liveBans.value,
   bannedCharIds: lineupBannedCharIds.value,
+  bossId: liveMatchBossId.value,
+  enemyTypes: liveMatchEnemyTypes.value,
 }));
 
 const lineupBanReady = computed(() => isLineupBanReady(lineupBanCtx.value));
@@ -5430,9 +5466,53 @@ const lineupEvaluation = computed(() =>
 const evaluatedLineups = computed(() => lineupEvaluation.value.all);
 const availableLineups = computed(() => lineupEvaluation.value.available);
 
+// ── 实况窗实时追牌与当前备战商店高亮（ADR-0247 §3） ──
+const liveSelfRecPlayer = computed(() => {
+  const recs = live.value?.records;
+  if (!recs?.players?.length) return null;
+  const selfIdx = liveSelfIndex.value || recs.selfIndex || 0;
+  if (selfIdx > 0) {
+    const found = recs.players.find((p) => p.index === selfIdx);
+    if (found) return found;
+  }
+  return recs.players.length === 1 ? recs.players[0] : null;
+});
+
+const liveOwnedCharMap = computed(() => {
+  const p = liveSelfRecPlayer.value;
+  if (!p) return new Map();
+  const chess = p.chess.length > 0 ? p.chess : (p.rounds[p.rounds.length - 1]?.chess ?? []);
+  return buildLineupOwnedMap(chess, p.index, liveMatchChessResolver.value);
+});
+
+const liveShopCharMap = computed(() => {
+  const recs = live.value?.records;
+  if (!recs?.shopRefreshes?.length) return new Map();
+  const state = live.value?.status?.state ?? netScene.value?.state ?? null;
+  const curRound = live.value?.status?.round || run.value.round || 0;
+  const owner = liveSelfRecPlayer.value?.index || liveSelfIndex.value || recs.selfIndex || 0;
+  return buildLiveShopCharMap({
+    refreshes: recs.shopRefreshes,
+    buys: recs.shopBuys,
+    currentRound: curRound,
+    state,
+    owner,
+    resolver: liveMatchChessResolver.value,
+  });
+});
+
+const liveLineupTrackingActive = computed(() =>
+  Boolean(
+    liveOwnedCharMap.value.size > 0 ||
+      liveShopCharMap.value.size > 0 ||
+      (liveSelfRecPlayer.value && (live.value?.status?.round ?? 0) > 0),
+  ),
+);
+
 // ── 信息窗「阵容编辑」状态与持久化 ──
 const lineupDraft = ref<LineupPreset | null>(null);
 const lineupEditingIsNew = ref(false);
+const lineupTransferOpen = ref(false);
 const lineupTabRef = ref<InstanceType<typeof LineupTab> | null>(null);
 
 let lineupsPending: LineupPreset[] | null = null;
@@ -5465,13 +5545,19 @@ function makeLineupId(): string {
 }
 
 function startNewLineup(): void {
+  lineupTransferOpen.value = false;
   lineupEditingIsNew.value = true;
   lineupDraft.value = createEmptyLineupPreset(makeLineupId());
 }
 
 function startEditLineup(preset: LineupPreset): void {
+  lineupTransferOpen.value = false;
   lineupEditingIsNew.value = false;
   lineupDraft.value = JSON.parse(JSON.stringify(preset)) as LineupPreset;
+}
+
+function handleImportLineups(incoming: LineupPreset[], mode: "merge" | "replace"): void {
+  persistLineups(mergeImportedLineups(savedLineups.value, incoming, mode));
 }
 
 function cancelEditLineup(): void {
@@ -5582,15 +5668,38 @@ function lineupBondNameOf(bondId: string): string {
   return bondById.value.get(bondId)?.name ?? bondId;
 }
 
-function lineupCharTipOf(charId: string, required?: boolean, elite?: boolean): string {
+function lineupCharTipOf(
+  charId: string,
+  required?: boolean,
+  elite?: boolean,
+  track?: LineupMemberTrack | null,
+): string {
   const info = lineupCharInfoMap.value.get(charId);
   const parts = [info?.name ?? charId];
   if (info?.tier) parts.push(`${ROMAN_TIER[info.tier] ?? info.tier} 阶`);
   if (elite) parts.push("目标精锐");
   if (required) parts.push("必要干员");
   if (lineupBannedCharIds.value?.has(charId)) parts.push("本局禁用");
-  const head = parts.join(" · ");
-  return info?.bonds.length ? `${head}\n${info.bonds.join("、")}` : head;
+  const lines = [parts.join(" · ")];
+  if (track?.owned) {
+    const o = track.owned;
+    const loc: string[] = [];
+    if (o.field > 0) loc.push(`场上 ${o.field}`);
+    if (o.bench > 0) loc.push(`备战 ${o.bench}`);
+    const stateDesc =
+      o.elite > 0
+        ? `已精锐 ×${o.elite}${o.normal > 0 ? ` + 初始 ×${o.normal}` : ""}`
+        : `已持有 ×${o.normal}${elite ? "（待精锐）" : ""}`;
+    lines.push(loc.length ? `${stateDesc} · ${loc.join(" / ")}` : stateDesc);
+  }
+  if (track?.inShop && track.shop) {
+    const s = track.shop;
+    const shopBits = [`当前商店在售 ×${s.count}`, `${s.minPrice} 金`];
+    if (s.frozen) shopBits.push("已冻结");
+    lines.push(shopBits.join(" · "));
+  }
+  if (info?.bonds.length) lines.push(info.bonds.join("、"));
+  return lines.join("\n");
 }
 
 function isLiveCharBanned(charId: string): boolean {
@@ -5658,12 +5767,25 @@ const activeLineupCeilings = computed(() => {
     formatTriggeredCeiling(tc, {
       bondName: lineupBondNameOf,
       charName: lineupCharNameOf,
+      bossName,
+      enemyTypeName: lineupEnemyTypeShortOf,
     }),
   );
   if (cur.triggeredCeilings.length > 1 && cur.preset.ceilingCombine === "max") {
     lines.push(`不叠加 · 共 -${cur.totalDrop}档`);
   }
   return lines;
+});
+
+const activeLineupProgress = computed<LineupProgress | null>(() => {
+  const cur = activeLineup.value;
+  if (!cur) return null;
+  return trackLineupProgress(cur.preset, {
+    owned: liveOwnedCharMap.value,
+    shop: liveShopCharMap.value,
+    bannedCharIds: lineupBannedCharIds.value,
+    active: liveLineupTrackingActive.value,
+  });
 });
 
 /**
@@ -5827,6 +5949,13 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
             本局可用 {{ availableLineups.length }} 套
           </span>
           <span class="grow" />
+          <button
+            class="ia-tbtn"
+            :class="{ on: lineupTransferOpen }"
+            @click="lineupTransferOpen = !lineupTransferOpen"
+          >
+            导入 / 导出
+          </button>
           <button class="ia-tbtn on" @click="startNewLineup">新建阵容</button>
         </template>
       </template>
@@ -6182,7 +6311,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 </div>
               </div>
 
-              <!-- 阵容干员需求 -->
+              <!-- 阵容干员需求（含场上 / 备战区追牌与当前备战商店高亮，ADR-0247 §3） -->
               <div
                 v-if="
                   activeLineup.preset.members.length ||
@@ -6190,7 +6319,18 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 "
                 class="lu-sec"
               >
-                <span class="lu-sub">干员</span>
+                <span class="lu-sub-col">
+                  <span class="lu-sub">干员</span>
+                  <span v-if="activeLineupProgress?.active" class="lu-prog">
+                    {{ activeLineupProgress.doneCount }}/{{ activeLineupProgress.totalCount }}
+                  </span>
+                  <span
+                    v-if="activeLineupProgress && activeLineupProgress.shopHitCount > 0"
+                    class="lu-shop-pill"
+                  >
+                    店 {{ activeLineupProgress.shopHitCount }}
+                  </span>
+                </span>
                 <div class="lu-ops">
                   <span
                     v-for="m in activeLineup.preset.members"
@@ -6200,8 +6340,18 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       elite: m.elite,
                       req: m.required,
                       banned: isLiveCharBanned(m.charId),
+                      owned: activeLineupProgress?.members[m.charId]?.status === 'done',
+                      partial: activeLineupProgress?.members[m.charId]?.status === 'partial',
+                      'in-shop': activeLineupProgress?.members[m.charId]?.inShop,
                     }"
-                    :title="lineupCharTipOf(m.charId, m.required, m.elite)"
+                    :title="
+                      lineupCharTipOf(
+                        m.charId,
+                        m.required,
+                        m.elite,
+                        activeLineupProgress?.members[m.charId],
+                      )
+                    "
                   >
                     <span class="lu-op-face">
                       <img
@@ -6216,7 +6366,33 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       }}</span>
                     </span>
                     <span class="lu-op-name">{{ lineupCharNameOf(m.charId) }}</span>
-                    <i v-if="m.required" class="lu-tag req">必</i>
+                    <i v-if="activeLineupProgress?.members[m.charId]?.inShop" class="lu-tag shop">
+                      店
+                    </i>
+                    <i
+                      v-if="activeLineupProgress?.members[m.charId]?.status === 'done'"
+                      class="lu-tag done"
+                    >
+                      ✓
+                    </i>
+                    <i
+                      v-else-if="
+                        activeLineupProgress?.members[m.charId]?.status === 'partial' &&
+                        activeLineupProgress.members[m.charId]?.owned
+                      "
+                      class="lu-tag part"
+                    >
+                      ×{{ activeLineupProgress.members[m.charId]!.owned!.normal }}
+                    </i>
+                    <i
+                      v-if="
+                        m.required &&
+                        activeLineupProgress?.members[m.charId]?.status !== 'done'
+                      "
+                      class="lu-tag req"
+                    >
+                      必
+                    </i>
                     <i v-if="isLiveCharBanned(m.charId)" class="lu-tag ban">禁</i>
                   </span>
 
@@ -6224,8 +6400,15 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                     v-for="(mg, gi) in activeLineup.preset.memberGroups"
                     :key="`lmg-${gi}`"
                     class="lu-mgroup"
+                    :class="{ done: activeLineupProgress?.groups[gi]?.done }"
                   >
-                    <em class="lu-mg-h">任{{ mg.need }}</em>
+                    <em class="lu-mg-h" :class="{ done: activeLineupProgress?.groups[gi]?.done }">
+                      任{{ mg.need }}<template v-if="activeLineupProgress?.active">
+                        {{ activeLineupProgress.groups[gi]?.got ?? 0 }}/{{
+                          activeLineupProgress.groups[gi]?.need ?? mg.need
+                        }}{{ activeLineupProgress.groups[gi]?.done ? "✓" : "" }}
+                      </template>
+                    </em>
                     <span
                       v-for="m in mg.members"
                       :key="m.charId"
@@ -6233,8 +6416,19 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       :class="{
                         elite: m.elite,
                         banned: isLiveCharBanned(m.charId),
+                        owned: activeLineupProgress?.groups[gi]?.members[m.charId]?.status === 'done',
+                        partial:
+                          activeLineupProgress?.groups[gi]?.members[m.charId]?.status === 'partial',
+                        'in-shop': activeLineupProgress?.groups[gi]?.members[m.charId]?.inShop,
                       }"
-                      :title="lineupCharTipOf(m.charId, false, m.elite)"
+                      :title="
+                        lineupCharTipOf(
+                          m.charId,
+                          false,
+                          m.elite,
+                          activeLineupProgress?.groups[gi]?.members[m.charId],
+                        )
+                      "
                     >
                       <span class="lu-op-face">
                         <img
@@ -6249,6 +6443,30 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                         }}</span>
                       </span>
                       <span class="lu-op-name">{{ lineupCharNameOf(m.charId) }}</span>
+                      <i
+                        v-if="activeLineupProgress?.groups[gi]?.members[m.charId]?.inShop"
+                        class="lu-tag shop"
+                      >
+                        店
+                      </i>
+                      <i
+                        v-if="
+                          activeLineupProgress?.groups[gi]?.members[m.charId]?.status === 'done'
+                        "
+                        class="lu-tag done"
+                      >
+                        ✓
+                      </i>
+                      <i
+                        v-else-if="
+                          activeLineupProgress?.groups[gi]?.members[m.charId]?.status ===
+                            'partial' &&
+                          activeLineupProgress.groups[gi]?.members[m.charId]?.owned
+                        "
+                        class="lu-tag part"
+                      >
+                        ×{{ activeLineupProgress.groups[gi]!.members[m.charId]!.owned!.normal }}
+                      </i>
                       <i v-if="isLiveCharBanned(m.charId)" class="lu-tag ban">禁</i>
                     </span>
                   </span>
@@ -7726,9 +7944,14 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
           :ban-ready="lineupBanReady"
           :banned-bonds="liveBans"
           :banned-char-ids="lineupBannedCharIds"
+          :live-boss-id="liveMatchBossId"
+          :live-enemy-types="liveMatchEnemyTypes"
           :bonds="bonds"
           :chesses="chessFile"
           :bands="bandsFile?.bands ?? []"
+          :boss-options="lineupBossOptions"
+          :enemy-type-options="lineupEnemyTypeOptions"
+          :transfer-open="lineupTransferOpen"
           :draft="lineupDraft"
           @create="startNewLineup"
           @edit="startEditLineup"
@@ -7737,6 +7960,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
           @remove="handleRemoveLineup"
           @save="handleSaveLineup"
           @cancel="cancelEditLineup"
+          @close-transfer="lineupTransferOpen = false"
+          @import-lineups="handleImportLineups"
         />
       </section>
 
@@ -13016,8 +13241,47 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 .lu-op.elite {
   border-color: rgba(242, 182, 46, 0.65);
 }
+.lu-op.owned {
+  border-color: rgba(46, 204, 138, 0.52);
+  background: rgba(24, 118, 78, 0.14);
+  opacity: 0.72;
+}
+.lu-op.partial {
+  border-color: rgba(242, 182, 46, 0.72);
+  background: rgba(242, 182, 46, 0.1);
+}
+.lu-op.in-shop {
+  border-color: #1be0b0;
+  background: rgba(14, 221, 168, 0.18);
+  box-shadow: 0 0 0 1px rgba(14, 221, 168, 0.35);
+  opacity: 1;
+}
 .lu-op.banned {
   opacity: 0.45;
+}
+.lu-sub-col {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 26px;
+}
+.lu-prog {
+  font-size: 8px;
+  color: var(--ak-dim-2);
+  font-variant-numeric: tabular-nums;
+}
+.lu-shop-pill {
+  padding: 0 3px;
+  border-radius: 2px;
+  background: rgba(14, 221, 168, 0.24);
+  border: 1px solid rgba(14, 221, 168, 0.65);
+  color: #79f7d6;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
 }
 .lu-op-face {
   width: 18px;
@@ -13059,6 +13323,21 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   background: rgba(214, 106, 94, 0.24);
   color: #e89b92;
 }
+.lu-tag.shop {
+  background: rgba(14, 221, 168, 0.28);
+  color: #84fae0;
+  font-weight: 700;
+}
+.lu-tag.done {
+  background: rgba(46, 204, 138, 0.24);
+  color: #7ee8ba;
+  font-weight: 700;
+}
+.lu-tag.part {
+  background: rgba(242, 182, 46, 0.24);
+  color: #f6d37c;
+  font-variant-numeric: tabular-nums;
+}
 .lu-mgroup {
   display: inline-flex;
   flex-wrap: wrap;
@@ -13068,10 +13347,17 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   border: 1px dashed rgba(216, 176, 113, 0.36);
   border-radius: 3px;
 }
+.lu-mgroup.done {
+  border-color: rgba(46, 204, 138, 0.48);
+  background: rgba(24, 118, 78, 0.08);
+}
 .lu-mg-h {
   font-style: normal;
   font-size: 8.5px;
   color: #e4bd73;
+}
+.lu-mg-h.done {
+  color: #7ee8ba;
 }
 .lu-notes-wrap {
   padding: 4px 6px;

@@ -11,7 +11,7 @@
  */
 
 import type { ChessResolver } from "./chessIdentity";
-import type { NetPlayer } from "./liveRounds";
+import type { NetPlayer, RecChess, RecShopBuy, RecShopRefresh } from "./liveRounds";
 
 /** 预设可选的基础优先级梯度（T0 最高，T3 最低；触发上限降档后实时梯度可继续下探 T4+） */
 export const LINEUP_TIERS = ["T0", "T1", "T2", "T3"] as const;
@@ -52,9 +52,9 @@ export type LineupCeilingMatch = "any" | "all";
 export type LineupCeilingCombine = "sum" | "max";
 
 /**
- * 上限变化规则（降档但不排除，ADR-0244 §2 / ADR-0246 §4）：
- *   · `match = "any"`（缺省，或）：列出的任一盟约或干员被禁即触发，全部被禁也只按本条 `drop` 降一次；
- *   · `match = "all"`（且）：列出的全部盟约与干员同时被禁才触发，按本条 `drop` 降档。
+ * 上限变化规则（降档但不排除，ADR-0244 §2 / ADR-0246 §4 / ADR-0247 §2）：
+ *   · `match = "any"`（缺省，或）：列出的任一盟约/干员被禁，或本局首领/特训命中即触发，多条同时命中也只按本条 `drop` 降一次；
+ *   · `match = "all"`（且）：列出的全部盟约与干员被禁，且本局首领（若配）命中任一所选首领、所选特训全部出现时才触发。
  */
 export interface LineupCeilingRule {
   id: string;
@@ -62,6 +62,10 @@ export interface LineupCeilingRule {
   bondIds: string[];
   /** 该上限方案依赖的干员 charId */
   charIds: string[];
+  /** 触发降档的本局最终领袖 id（ADR-0247 §2） */
+  bossIds?: string[];
+  /** 触发降档的本局随机特训类型（ADR-0247 §2） */
+  enemyTypes?: string[];
   /** 规则内条件的组合方式（缺省 `"any"`） */
   match?: LineupCeilingMatch;
   /** 触发时下调的梯度档数（1..4，缺省 1） */
@@ -82,6 +86,10 @@ export interface LineupPreset {
   requireBannedBonds: string[];
   /** 必需被禁干员（任一未被禁即排除，ADR-0246 §3） */
   requireBannedChars: string[];
+  /** 忌遇首领（本局最终领袖命中任一即排除，ADR-0247 §2） */
+  avoidBossIds: string[];
+  /** 忌遇特训敌人类型（本局 3 类随机特训命中任一即排除，ADR-0247 §2） */
+  avoidEnemyTypes: string[];
   /** 盟约任选条件组（任一组可用数 < need 即排除） */
   bondGroups: LineupBondGroup[];
   /** 阵容干员需求（其中 `required = true` 的干员被禁即排除） */
@@ -98,15 +106,19 @@ export interface LineupPreset {
   notes: string;
 }
 
-/** 本局禁用判定上下文 */
+/** 本局禁用与对局环境判定上下文 */
 export interface LineupBanContext {
   /** 本局被禁用的盟约 id */
   bannedBonds: readonly string[];
   /**
    * 本局本席被禁用的干员 `charId`。
-   * `null` 表示当前仅读到禁用盟约、尚未拿到个人禁人表（此时只按盟约筛，不误判为 0 干员被禁）。
+   * `null` 表示尚未就绪（此时只按盟约筛，不误判为 0 干员被禁）。
    */
   bannedCharIds: ReadonlySet<string> | readonly string[] | null;
+  /** 本局最终领袖 id（不含 15 回合前未揭示的隐藏首领，ADR-0247 §2） */
+  bossId?: string | null;
+  /** 本局抽中的 3 类随机特训类型（ADR-0247 §2） */
+  enemyTypes?: readonly string[];
 }
 
 /** 一条已触发的上限降档明细 */
@@ -114,6 +126,8 @@ export interface TriggeredCeiling {
   rule: LineupCeilingRule;
   missingBonds: string[];
   missingChars: string[];
+  matchedBossIds: string[];
+  matchedEnemyTypes: string[];
   drop: number;
 }
 
@@ -122,7 +136,7 @@ export interface EvaluatedLineup {
   preset: LineupPreset;
   /** 在玩家预设列表中的原始顺序（0 起，同梯度内按它保序） */
   order: number;
-  /** 是否被本局 ban 位排除 */
+  /** 是否被本局 ban 位或首领/特训条件排除 */
   excluded: boolean;
   /** 被禁用的必需盟约 id */
   blockedBonds: string[];
@@ -130,6 +144,10 @@ export interface EvaluatedLineup {
   unbannedRequiredBanBonds: string[];
   /** 要求被禁但本局未被禁（仍然存在）的干员 charId */
   unbannedRequiredBanChars: string[];
+  /** 命中的忌遇本局最终领袖 id */
+  blockedBossId: string | null;
+  /** 命中的忌遇本局特训类型 */
+  blockedEnemyTypes: string[];
   /** 未达标的盟约任选组下标 */
   blockedBondGroups: number[];
   /** 被禁用的必要干员 charId */
@@ -250,13 +268,17 @@ export function normalizeLineupCeilingRules(raw: unknown): LineupCeilingRule[] {
     const o = item as Record<string, unknown>;
     const bondIds = uniqueStrings(o.bondIds);
     const charIds = uniqueStrings(o.charIds);
-    if (!bondIds.length && !charIds.length) continue;
+    const bossIds = uniqueStrings(o.bossIds);
+    const enemyTypes = uniqueStrings(o.enemyTypes);
+    if (!bondIds.length && !charIds.length && !bossIds.length && !enemyTypes.length) continue;
     seq += 1;
     const id = typeof o.id === "string" && o.id.trim() ? o.id.trim() : `ceil_${seq}`;
     const match: LineupCeilingMatch = o.match === "all" ? "all" : "any";
     const drop = clampInt(o.drop, 1, MAX_CEILING_DROP, 1);
     const note = typeof o.note === "string" ? o.note.trim().slice(0, 120) : "";
     const rule: LineupCeilingRule = { id, bondIds, charIds, match, drop };
+    if (bossIds.length) rule.bossIds = bossIds;
+    if (enemyTypes.length) rule.enemyTypes = enemyTypes;
     if (note) rule.note = note;
     out.push(rule);
   }
@@ -272,6 +294,8 @@ export function createEmptyLineupPreset(id: string): LineupPreset {
     requiredBonds: [],
     requireBannedBonds: [],
     requireBannedChars: [],
+    avoidBossIds: [],
+    avoidEnemyTypes: [],
     bondGroups: [],
     members: [],
     memberGroups: [],
@@ -310,6 +334,8 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
   // 同一盟约不能同时出现在必需与必禁中：以必需优先，剔除冲突项
   const requireBannedBonds = uniqueStrings(o.requireBannedBonds).filter((id) => !reqSet.has(id));
   const requireBannedChars = uniqueStrings(o.requireBannedChars);
+  const avoidBossIds = uniqueStrings(o.avoidBossIds);
+  const avoidEnemyTypes = uniqueStrings(o.avoidEnemyTypes);
   const bondGroups = normalizeLineupBondGroups(o.bondGroups);
   const members = normalizeLineupMembers(o.members);
   const memberGroups = normalizeLineupMemberGroups(o.memberGroups);
@@ -327,6 +353,8 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
     requiredBonds,
     requireBannedBonds,
     requireBannedChars,
+    avoidBossIds,
+    avoidEnemyTypes,
     bondGroups,
     members,
     memberGroups,
@@ -405,7 +433,7 @@ export function isLineupBanReady(ctx: LineupBanContext): boolean {
   return size > 0;
 }
 
-/** 评估单套预设在当前禁用上下文下的可用性与实时梯度 */
+/** 评估单套预设在当前禁用与对局环境上下文下的可用性与实时梯度 */
 export function evaluateLineup(
   preset: LineupPreset,
   ctx: LineupBanContext,
@@ -413,6 +441,8 @@ export function evaluateLineup(
 ): EvaluatedLineup {
   const bannedBonds = new Set(ctx.bannedBonds);
   const bannedChars = toCharSet(ctx.bannedCharIds);
+  const liveBossId = typeof ctx.bossId === "string" && ctx.bossId ? ctx.bossId : null;
+  const liveEnemyTypes = new Set(ctx.enemyTypes ?? []);
 
   const blockedBonds = preset.requiredBonds.filter((id) => bannedBonds.has(id));
   const unbannedRequiredBanBonds = (preset.requireBannedBonds ?? []).filter(
@@ -422,6 +452,9 @@ export function evaluateLineup(
     bannedChars !== null
       ? (preset.requireBannedChars ?? []).filter((id) => !bannedChars.has(id))
       : [];
+  const blockedBossId =
+    liveBossId && (preset.avoidBossIds ?? []).includes(liveBossId) ? liveBossId : null;
+  const blockedEnemyTypes = (preset.avoidEnemyTypes ?? []).filter((t) => liveEnemyTypes.has(t));
   const blockedBondGroups: number[] = [];
   preset.bondGroups.forEach((g, idx) => {
     if (!g.bondIds.length) return;
@@ -454,6 +487,8 @@ export function evaluateLineup(
     blockedBonds.length > 0 ||
     unbannedRequiredBanBonds.length > 0 ||
     unbannedRequiredBanChars.length > 0 ||
+    blockedBossId !== null ||
+    blockedEnemyTypes.length > 0 ||
     blockedBondGroups.length > 0 ||
     blockedRequiredChars.length > 0 ||
     blockedMemberGroups.length > 0;
@@ -462,21 +497,40 @@ export function evaluateLineup(
   let totalDrop = 0;
   if (!excluded) {
     for (const rule of preset.ceilingRules) {
+      const ruleBossIds = rule.bossIds ?? [];
+      const ruleEnemyTypes = rule.enemyTypes ?? [];
       const hasBonds = rule.bondIds.length > 0;
       const hasChars = rule.charIds.length > 0;
-      if (!hasBonds && !hasChars) continue;
+      const hasBosses = ruleBossIds.length > 0;
+      const hasEnemyTypes = ruleEnemyTypes.length > 0;
+      if (!hasBonds && !hasChars && !hasBosses && !hasEnemyTypes) continue;
       const missingBonds = rule.bondIds.filter((id) => bannedBonds.has(id));
       const missingChars =
         bannedChars !== null ? rule.charIds.filter((id) => bannedChars.has(id)) : [];
+      const matchedBossIds =
+        liveBossId && ruleBossIds.includes(liveBossId) ? [liveBossId] : [];
+      const matchedEnemyTypes = ruleEnemyTypes.filter((t) => liveEnemyTypes.has(t));
       const match: LineupCeilingMatch = rule.match === "all" ? "all" : "any";
       const triggered =
         match === "all"
           ? (!hasBonds || missingBonds.length === rule.bondIds.length) &&
-            (!hasChars || (bannedChars !== null && missingChars.length === rule.charIds.length))
-          : missingBonds.length > 0 || missingChars.length > 0;
+            (!hasChars || (bannedChars !== null && missingChars.length === rule.charIds.length)) &&
+            (!hasBosses || matchedBossIds.length > 0) &&
+            (!hasEnemyTypes || matchedEnemyTypes.length === ruleEnemyTypes.length)
+          : missingBonds.length > 0 ||
+            missingChars.length > 0 ||
+            matchedBossIds.length > 0 ||
+            matchedEnemyTypes.length > 0;
       if (triggered) {
         const drop = clampInt(rule.drop, 1, MAX_CEILING_DROP, 1);
-        triggeredCeilings.push({ rule, missingBonds, missingChars, drop });
+        triggeredCeilings.push({
+          rule,
+          missingBonds,
+          missingChars,
+          matchedBossIds,
+          matchedEnemyTypes,
+          drop,
+        });
       }
     }
     if (triggeredCeilings.length > 0) {
@@ -499,6 +553,8 @@ export function evaluateLineup(
     blockedBonds,
     unbannedRequiredBanBonds,
     unbannedRequiredBanChars,
+    blockedBossId,
+    blockedEnemyTypes,
     blockedBondGroups,
     blockedRequiredChars,
     blockedMemberGroups,
@@ -532,16 +588,20 @@ export function recommendLineups(
   return { all, available };
 }
 
+export interface LineupNameLookup {
+  bondName: (bondId: string) => string;
+  charName: (charId: string) => string;
+  bossName?: (bossId: string) => string;
+  enemyTypeName?: (enemyType: string) => string;
+}
+
 /**
- * 生成排除原因的简短状态摘要（如 `缺盟约：叙拉古` / `缺必要干员：拉普兰德`）。
+ * 生成排除原因的简短状态摘要（如 `禁盟约 维多利亚` / `忌首领 假想敌：胄`）。
  * 只陈述数据状态，不写操作引导（ADR-0063）。
  */
 export function formatExclusionSummary(
   ev: EvaluatedLineup,
-  look: {
-    bondName: (bondId: string) => string;
-    charName: (charId: string) => string;
-  },
+  look: LineupNameLookup,
 ): string {
   if (!ev.excluded) return "";
   const parts: string[] = [];
@@ -553,6 +613,14 @@ export function formatExclusionSummary(
   }
   if (ev.unbannedRequiredBanChars.length) {
     parts.push(`未禁干员 ${ev.unbannedRequiredBanChars.map((id) => look.charName(id) || id).join("、")}`);
+  }
+  if (ev.blockedBossId) {
+    parts.push(`忌首领 ${look.bossName?.(ev.blockedBossId) || ev.blockedBossId}`);
+  }
+  if (ev.blockedEnemyTypes.length) {
+    parts.push(
+      `忌特训 ${ev.blockedEnemyTypes.map((t) => look.enemyTypeName?.(t) || t).join("、")}`,
+    );
   }
   if (ev.blockedBondGroups.length) {
     const labels = ev.blockedBondGroups.map((idx) => {
@@ -577,22 +645,415 @@ export function formatExclusionSummary(
 }
 
 /**
- * 生成单条触发的上限降档摘要（如 `缺谢拉格（-1档）：无谢拉格转纯叙拉古`）。
+ * 生成单条触发的上限降档摘要（如 `缺 谢拉格（-1档） · 无谢拉格转纯叙拉古` / `同遇 飞行+反伤（-2档）`）。
  */
 export function formatTriggeredCeiling(
   tc: TriggeredCeiling,
-  look: {
-    bondName: (bondId: string) => string;
-    charName: (charId: string) => string;
-  },
+  look: LineupNameLookup,
 ): string {
   const missing = [
     ...tc.missingBonds.map((id) => look.bondName(id) || id),
     ...tc.missingChars.map((id) => look.charName(id) || id),
   ];
-  const isAllMulti = tc.rule.match === "all" && missing.length > 1;
-  const prefix = isAllMulti ? "同缺" : "缺";
-  const sep = isAllMulti ? "+" : "、";
-  const head = missing.length ? `${prefix} ${missing.join(sep)}（-${tc.drop}档）` : `-${tc.drop}档`;
+  const encountered = [
+    ...(tc.matchedBossIds ?? []).map((id) => look.bossName?.(id) || id),
+    ...(tc.matchedEnemyTypes ?? []).map((t) => look.enemyTypeName?.(t) || t),
+  ];
+  const isAll = tc.rule.match === "all";
+  const segs: string[] = [];
+  if (missing.length) {
+    const allMulti = isAll && missing.length > 1;
+    segs.push(`${allMulti ? "同缺" : "缺"} ${missing.join(allMulti ? "+" : "、")}`);
+  }
+  if (encountered.length) {
+    const allMulti = isAll && encountered.length > 1;
+    segs.push(`${allMulti ? "同遇" : "遇"} ${encountered.join(allMulti ? "+" : "、")}`);
+  }
+  const head = segs.length ? `${segs.join(" · ")}（-${tc.drop}档）` : `-${tc.drop}档`;
   return tc.rule.note ? `${head} · ${tc.rule.note}` : head;
+}
+
+// ── 预设导入 / 导出（JSON + 文本分享码，ADR-0247 §1） ────────────────────────
+
+export const LINEUP_SHARE_PREFIX = "SPH-LU1:";
+
+export interface LineupTransferEnvelope {
+  format: "sph-lineups";
+  version: 1;
+  lineups: LineupPreset[];
+}
+
+export type LineupImportResult =
+  | { ok: true; lineups: LineupPreset[] }
+  | { ok: false; error: string };
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlToBytes(encoded: string): Uint8Array | null {
+  try {
+    const clean = encoded.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    if (!clean || /[^A-Za-z0-9+/=]/.test(clean)) return null;
+    const pad = clean.length % 4 === 0 ? "" : "=".repeat(4 - (clean.length % 4));
+    const bin = atob(clean + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** 导出标准信封格式 JSON 字符串（用于下载 `.json` 文件或复制文本） */
+export function exportLineupsJson(presets: readonly LineupPreset[]): string {
+  const envelope: LineupTransferEnvelope = {
+    format: "sph-lineups",
+    version: 1,
+    lineups: normalizeLineupPresets(presets),
+  };
+  return JSON.stringify(envelope, null, 2);
+}
+
+/** 导出单套或整份预设的紧凑分享码（`SPH-LU1:...`） */
+export function encodeLineupShareCode(presets: readonly LineupPreset[]): string {
+  const envelope: LineupTransferEnvelope = {
+    format: "sph-lineups",
+    version: 1,
+    lineups: normalizeLineupPresets(presets),
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(envelope));
+  return `${LINEUP_SHARE_PREFIX}${bytesToBase64Url(bytes)}`;
+}
+
+const KNOWN_PRESET_KEYS = [
+  "name",
+  "tier",
+  "requiredBonds",
+  "requireBannedBonds",
+  "requireBannedChars",
+  "avoidBossIds",
+  "avoidEnemyTypes",
+  "bondGroups",
+  "members",
+  "memberGroups",
+  "ceilingRules",
+  "bandIds",
+  "notes",
+] as const;
+
+function looksLikePresetObject(v: unknown): boolean {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return KNOWN_PRESET_KEYS.some((k) => k in o);
+}
+
+/** 解析用户粘贴或上传的分享码 / JSON 文本，返回归一化后的预设列表 */
+export function parseLineupsImport(raw: string): LineupImportResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: "内容为空" };
+
+  let jsonText = trimmed;
+  if (trimmed.startsWith(LINEUP_SHARE_PREFIX)) {
+    const body = trimmed.slice(LINEUP_SHARE_PREFIX.length);
+    const bytes = base64UrlToBytes(body);
+    if (!bytes) return { ok: false, error: "分享码损坏或格式不正确" };
+    try {
+      jsonText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return { ok: false, error: "分享码解码失败" };
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return { ok: false, error: "JSON 或分享码格式无法识别" };
+  }
+
+  let rawList: unknown[] | null = null;
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const o = parsed as Record<string, unknown>;
+    if (Array.isArray(o.lineups)) {
+      rawList = o.lineups;
+    } else if (looksLikePresetObject(o)) {
+      rawList = [o];
+    }
+  }
+
+  if (!rawList) return { ok: false, error: "未找到阵容列表字段" };
+  const validItems = rawList.filter(looksLikePresetObject);
+  if (!validItems.length) return { ok: false, error: "内容里没有有效阵容" };
+
+  const normalized = normalizeLineupPresets(validItems);
+  if (!normalized.length) return { ok: false, error: "内容里没有有效阵容" };
+  return { ok: true, lineups: normalized };
+}
+
+/** 合并或覆盖导入的预设（`merge` 保留原顺序且为冲突 ID 生成新后缀，`replace` 整份替换） */
+export function mergeImportedLineups(
+  existing: readonly LineupPreset[],
+  incoming: readonly LineupPreset[],
+  mode: "merge" | "replace",
+): LineupPreset[] {
+  if (mode === "replace") {
+    return normalizeLineupPresets(incoming);
+  }
+  return normalizeLineupPresets([...existing, ...incoming]);
+}
+
+// ── 实况窗追牌进度与当前备战商店高亮（ADR-0247 §3） ────────────────────────
+
+/** 商店处于可购买窗口的阶段枚举：2 特训备战 / 3 备战 / 103 重开特训备战 */
+export const LINEUP_SHOP_PREP_STATES: ReadonlySet<number> = new Set([2, 3, 103]);
+
+/** 单名干员在我方场上 + 备战区的实时持有统计 */
+export interface LineupOwnedInfo {
+  charId: string;
+  /** 持有总实例数（初始 + 精锐） */
+  total: number;
+  /** 初始态实例数 */
+  normal: number;
+  /** 精锐态实例数 */
+  elite: number;
+  /** 上阵数量（`posKnown` 为真时按 `pos > 0` 统计，否则计入上阵） */
+  field: number;
+  /** 备战区数量（`posKnown && pos <= 0`） */
+  bench: number;
+}
+
+/** 当前备战商店仍在架上的单名干员信息 */
+export interface LineupShopOffer {
+  charId: string;
+  /** 商店货架上当前未买的张数 */
+  count: number;
+  /** 最低标价（金币） */
+  minPrice: number;
+  /** 是否有至少一格已冻结 */
+  frozen: boolean;
+}
+
+export type LineupMemberTrackStatus = "done" | "partial" | "missing";
+
+export interface LineupMemberTrack {
+  charId: string;
+  status: LineupMemberTrackStatus;
+  owned: LineupOwnedInfo | null;
+  /** 当前备战商店正好在售且仍需抓取 */
+  inShop: boolean;
+  shop: LineupShopOffer | null;
+}
+
+export interface LineupGroupTrack {
+  need: number;
+  /** 已达标成员数（无精锐要求有即算 1；标精锐则需已精锐） */
+  got: number;
+  /** 已持有任意形态的成员数 */
+  ownedCount: number;
+  done: boolean;
+  members: Record<string, LineupMemberTrack>;
+}
+
+export interface LineupProgress {
+  /** 是否已有实时对局布阵或商店数据（未进局 / 仅 Ban 选阶段时为 false） */
+  active: boolean;
+  /** 固定干员追踪（key = charId） */
+  members: Record<string, LineupMemberTrack>;
+  /** 任选干员组追踪（与 `preset.memberGroups` 一一对应） */
+  groups: LineupGroupTrack[];
+  /** 已完成项总数（固定干员完成数 + 已凑齐任选组数） */
+  doneCount: number;
+  /** 总需求项数（未禁固定干员数 + 任选组数） */
+  totalCount: number;
+  /** 当前商店刷出且仍需抓取的目标干员去重数 */
+  shopHitCount: number;
+}
+
+/**
+ * 从实时我方棋子列表（`RecPlayer.chess`）汇总每名干员的场上 / 备战区 / 初始 / 精锐持有数。
+ * 跳过装备 / 法术 / 装置（`kind !== 0`），经 `ChessResolver.chessById` 覆盖自选（DIY）位。
+ */
+export function buildLineupOwnedMap(
+  chess: readonly RecChess[] | null | undefined,
+  owner: number,
+  resolver: Pick<ChessResolver, "chessById">,
+): Map<string, LineupOwnedInfo> {
+  const map = new Map<string, LineupOwnedInfo>();
+  if (!chess?.length) return map;
+  for (const c of chess) {
+    if (c.kind !== 0 || !c.id) continue;
+    const entry = resolver.chessById(c.id, owner);
+    if (!entry.charId || entry.item) continue;
+    const info = map.get(entry.charId) ?? {
+      charId: entry.charId,
+      total: 0,
+      normal: 0,
+      elite: 0,
+      field: 0,
+      bench: 0,
+    };
+    info.total += 1;
+    if (entry.golden) info.elite += 1;
+    else info.normal += 1;
+    if (c.posKnown && c.pos <= 0) info.bench += 1;
+    else info.field += 1;
+    map.set(entry.charId, info);
+  }
+  return map;
+}
+
+/**
+ * 从实时商店流水（`Records.shopRefreshes` / `shopBuys`）提取**当前备战商店仍在架上**的干员集合。
+ * 仅在备战阶段（`state ∈ {2, 3, 103}`）且最新快照回合与当前回合一致时有效；
+ * 自动扣除同一 `(round, seq)` 已被买走的槽位，避免已买货位或上回合旧店误亮。
+ */
+export function buildLiveShopCharMap(input: {
+  refreshes?: readonly RecShopRefresh[] | null;
+  buys?: readonly RecShopBuy[] | null;
+  currentRound: number;
+  state: number | null;
+  owner: number;
+  resolver: Pick<ChessResolver, "chessByIdent">;
+}): Map<string, LineupShopOffer> {
+  const out = new Map<string, LineupShopOffer>();
+  const { refreshes, buys, currentRound, state, owner, resolver } = input;
+  if (!refreshes?.length || currentRound <= 0) return out;
+  if (state !== null && !LINEUP_SHOP_PREP_STATES.has(state)) return out;
+
+  // 找当前回合最新的一版（`shopRefreshes` 已按 `(round, seq)` 排序，仍用遍历取最大保证稳健）
+  let latest: RecShopRefresh | null = null;
+  for (const r of refreshes) {
+    if (r.round !== currentRound) continue;
+    if (!latest || r.seq >= latest.seq) latest = r;
+  }
+  if (!latest || !latest.goods?.length) return out;
+
+  const boughtSlots = new Set<number>();
+  for (const b of buys ?? []) {
+    if (b.round === latest.round && b.seq === latest.seq) {
+      boughtSlots.add(b.slot);
+    }
+  }
+
+  for (const g of latest.goods) {
+    if (boughtSlots.has(g.slot)) continue;
+    const entry = resolver.chessByIdent(g.chess, owner);
+    if (!entry.charId || entry.item) continue;
+    const prev = out.get(entry.charId);
+    if (!prev) {
+      out.set(entry.charId, {
+        charId: entry.charId,
+        count: 1,
+        minPrice: g.price,
+        frozen: Boolean(g.frozen),
+      });
+    } else {
+      prev.count += 1;
+      if (g.price < prev.minPrice) prev.minPrice = g.price;
+      if (g.frozen) prev.frozen = true;
+    }
+  }
+  return out;
+}
+
+function memberStatusOf(
+  owned: LineupOwnedInfo | null,
+  wantElite?: boolean,
+): LineupMemberTrackStatus {
+  if (!owned || owned.total <= 0) return "missing";
+  if (wantElite) return owned.elite > 0 ? "done" : "partial";
+  return "done";
+}
+
+/** 计算一套预设在当前实时对局中的追牌与商店出货高亮状态（ADR-0247 §3） */
+export function trackLineupProgress(
+  preset: LineupPreset,
+  input: {
+    owned: ReadonlyMap<string, LineupOwnedInfo>;
+    shop: ReadonlyMap<string, LineupShopOffer>;
+    bannedCharIds?: ReadonlySet<string> | null;
+    active: boolean;
+  },
+): LineupProgress {
+  const { owned, shop, bannedCharIds, active } = input;
+  const members: Record<string, LineupMemberTrack> = {};
+  const shopHitIds = new Set<string>();
+  let doneCount = 0;
+  let totalCount = 0;
+
+  for (const m of preset.members) {
+    const banned = Boolean(bannedCharIds?.has(m.charId));
+    const own = active ? owned.get(m.charId) ?? null : null;
+    const status: LineupMemberTrackStatus = active ? memberStatusOf(own, m.elite) : "missing";
+    const offer = active ? shop.get(m.charId) ?? null : null;
+    const inShop = Boolean(active && !banned && status !== "done" && offer);
+    if (inShop) shopHitIds.add(m.charId);
+    members[m.charId] = {
+      charId: m.charId,
+      status,
+      owned: own,
+      inShop,
+      shop: offer,
+    };
+    if (!banned) {
+      totalCount += 1;
+      if (status === "done") doneCount += 1;
+    }
+  }
+
+  const groups: LineupGroupTrack[] = preset.memberGroups.map((g) => {
+    const need = Math.min(g.members.length, Math.max(1, g.need));
+    let got = 0;
+    let ownedCount = 0;
+    const rawTracks: LineupMemberTrack[] = [];
+    for (const m of g.members) {
+      const banned = Boolean(bannedCharIds?.has(m.charId));
+      const own = active ? owned.get(m.charId) ?? null : null;
+      const status: LineupMemberTrackStatus = active ? memberStatusOf(own, m.elite) : "missing";
+      if (!banned && own && own.total > 0) ownedCount += 1;
+      if (!banned && status === "done") got += 1;
+      rawTracks.push({
+        charId: m.charId,
+        status,
+        owned: own,
+        inShop: false,
+        shop: active ? shop.get(m.charId) ?? null : null,
+      });
+    }
+    const done = active && got >= need;
+    const gMap: Record<string, LineupMemberTrack> = {};
+    for (let i = 0; i < g.members.length; i += 1) {
+      const m = g.members[i];
+      const tr = rawTracks[i];
+      const banned = Boolean(bannedCharIds?.has(m.charId));
+      // 组未凑齐时所有未完成成员在商店都标亮；组已凑齐后仅对已持有但待精锐（partial）的成员标亮
+      const stillWants = !done ? tr.status !== "done" : tr.status === "partial";
+      const inShop = Boolean(active && !banned && stillWants && tr.shop);
+      if (inShop) shopHitIds.add(m.charId);
+      gMap[m.charId] = { ...tr, inShop };
+    }
+    if (g.members.length > 0) {
+      totalCount += 1;
+      if (done) doneCount += 1;
+    }
+    return { need, got, ownedCount, done, members: gMap };
+  });
+
+  return {
+    active,
+    members,
+    groups,
+    doneCount,
+    totalCount,
+    shopHitCount: shopHitIds.size,
+  };
 }
