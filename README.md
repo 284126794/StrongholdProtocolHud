@@ -54,6 +54,10 @@
 推荐开局策略（可空、可多选）、自定义运营思路文本，以及整份 JSON / 单套分享码（`SPH-LU1:`）导入导出。保存后即时同步至实况窗，并随本机 `config.json` 持久化。
 过渡用的干员可以单独放进「[道中抓卡](docs/adr/0248-lineup-transit-members.md)」。备战商店刷出仍需抓取的干员时，实况窗会在「道中」行标亮 `店`。这份名单不影响阵容推荐和成型进度。
 
+**[商店抓卡提醒](docs/adr/0249-lineup-shop-priority-and-competition.md)** 按优先级高亮在售目标。必要干员用金色排在最前，普通干员和任选组用青绿，道中干员用蓝色。
+点干员卡可在本局停追，再点恢复。「结束道中」一次关闭全部道中提醒，「恢复道中」会保留单独停追的选择。停追不影响成型进度，下一局自动恢复。
+卡上的 `争2` 表示本回合有两名队友持有这名干员。悬停可看每人的场上和备战区数量，位置不明的单独列出。
+
 <p align="center">
   <img src="docs/images/readme/lineups-editor.png" width="440" alt="信息窗阵容编辑：预设列表、本局可用与上限降档状态">
   <img src="docs/images/readme/lineups-live.png" width="260" alt="实况窗阵容推荐：自动排 Ban、上限降档排序与下拉查看思路">

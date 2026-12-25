@@ -173,6 +173,7 @@ import BossGlyph from "./BossGlyph.vue";
 import TrophyBadge from "./TrophyBadge.vue";
 import {
   bannedCharIdsFromNet,
+  buildLineupCompetitionMap,
   buildLineupOwnedMap,
   buildLiveShopCharMap,
   createEmptyLineupPreset,
@@ -3893,6 +3894,7 @@ watch(
   () => net.value?.endedAt ?? 0,
   (at) => {
     if (!at) return;
+    resetLineupStops();
     const cur = run.value;
     const dirty =
       cur.bossId !== null ||
@@ -3921,6 +3923,7 @@ watch(
   () => live.value?.endedSeq ?? 0,
   (n, prev) => {
     if (!n || n === prev) return;
+    resetLineupStops();
     void api.logMark(`[run] ${GROUP} 清场（endedSeq ${prev}→${n}）`);
     run.value = emptyHudRun();
     persist("清场-endedSeq");
@@ -5213,6 +5216,7 @@ watch([live, acEnemies, netScene], () => {
   // 只靠内存的 `battleSig` 不够 —— 没提权读不了内存时那一份是空的（ADR-0059 的三级来源）。
   const seed = nt?.stageSeed ?? 0;
   if (seed && seed !== netSeed.value) {
+    if (netSeed.value) resetLineupStops();
     netSeed.value = seed;
     if (next.bountyKeys.length) {
       next = { ...next, bountyKeys: [] };
@@ -5485,6 +5489,15 @@ const liveOwnedCharMap = computed(() => {
   return buildLineupOwnedMap(chess, p.index, liveMatchChessResolver.value);
 });
 
+const liveLineupCompetition = computed(() =>
+  buildLineupCompetitionMap(
+    live.value?.records,
+    live.value?.status,
+    liveSelfIndex.value,
+    liveMatchChessResolver.value,
+  ),
+);
+
 const liveShopCharMap = computed(() => {
   const recs = live.value?.records;
   if (!recs?.shopRefreshes?.length) return new Map();
@@ -5508,6 +5521,15 @@ const liveLineupTrackingActive = computed(() =>
       (liveSelfRecPlayer.value && (live.value?.status?.round ?? 0) > 0),
   ),
 );
+
+// 本局单人停追跟随干员，结束道中只影响道中行。切换预设或暂时读不到持仓时均保留。
+const stoppedCharIds = ref(new Set<string>());
+const transitStopped = ref(false);
+
+function resetLineupStops() {
+  stoppedCharIds.value.clear();
+  transitStopped.value = false;
+}
 
 // ── 信息窗「阵容编辑」状态与持久化 ──
 const lineupDraft = ref<LineupPreset | null>(null);
@@ -5680,12 +5702,15 @@ function lineupCharTipOf(
   if (elite) parts.push("目标精锐");
   if (required) parts.push("必要干员");
   if (lineupBannedCharIds.value?.has(charId)) parts.push("本局禁用");
+  if (track?.stopped) parts.push("本局停追");
   const lines = [parts.join(" · ")];
   if (track?.owned) {
     const o = track.owned;
     const loc: string[] = [];
     if (o.field > 0) loc.push(`场上 ${o.field}`);
     if (o.bench > 0) loc.push(`备战 ${o.bench}`);
+    const unknown = o.total - o.field - o.bench;
+    if (unknown) loc.push(`位置未知 ${unknown}`);
     const stateDesc =
       o.elite > 0
         ? `已精锐 ×${o.elite}${o.normal > 0 ? ` + 初始 ×${o.normal}` : ""}`
@@ -5697,6 +5722,14 @@ function lineupCharTipOf(
     const shopBits = [`当前商店在售 ×${s.count}`, `${s.minPrice} 金`];
     if (s.frozen) shopBits.push("已冻结");
     lines.push(shopBits.join(" · "));
+  }
+  if (track) {
+    for (const p of liveLineupCompetition.value.get(charId) ?? []) {
+      const unknown = p.total - p.field - p.bench;
+      const where = [`场上 ${p.field}`, `备战 ${p.bench}`];
+      if (unknown) where.push(`位置未知 ${unknown}`);
+      lines.push(`P${p.index}${p.name ? ` ${p.name}` : ""} · ${where.join(" / ")}`);
+    }
   }
   if (info?.bonds.length) lines.push(info.bonds.join("、"));
   return lines.join("\n");
@@ -5784,6 +5817,8 @@ const activeLineupProgress = computed<LineupProgress | null>(() => {
     owned: liveOwnedCharMap.value,
     shop: liveShopCharMap.value,
     bannedCharIds: lineupBannedCharIds.value,
+    stoppedCharIds: stoppedCharIds.value,
+    transitStopped: transitStopped.value,
     active: liveLineupTrackingActive.value,
   });
 });
@@ -5795,21 +5830,26 @@ const activeLineupMemberRows = computed(() => {
   return [
     {
       label: "干员",
-      members: preset.members,
-      groups: preset.memberGroups,
-      tracks: progress.members,
+      transit: false,
+      sections: [
+        { members: preset.members, tracks: progress.members, group: null },
+        ...preset.memberGroups.map((g, i) => ({
+          members: g.members,
+          tracks: progress.groups[i].members,
+          group: progress.groups[i],
+        })),
+      ],
       shopHitCount: progress.shopHitCount,
       completion: progress.active ? `${progress.doneCount}/${progress.totalCount}` : "",
     },
     {
       label: "道中",
-      members: preset.transitMembers,
-      groups: [],
-      tracks: progress.transit,
+      transit: true,
+      sections: [{ members: preset.transitMembers, tracks: progress.transit, group: null }],
       shopHitCount: progress.transitShopHitCount,
       completion: "",
     },
-  ].filter((row) => row.members.length || row.groups.length);
+  ].filter((row) => row.sections.some((section) => section.members.length));
 });
 
 /**
@@ -6335,90 +6375,59 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 </div>
               </div>
 
-              <!-- 最终阵容与道中抓卡分行追踪（ADR-0247 §3、ADR-0248） -->
-              <div v-for="row in activeLineupMemberRows" :key="row.label" class="lu-sec">
+              <!-- 最终阵容与道中各自计数，固定和任选干员共用同一套追牌按钮。 -->
+              <div
+                v-for="row in activeLineupMemberRows"
+                :key="row.label"
+                class="lu-sec"
+                :class="{ transit: row.transit }"
+              >
                 <span class="lu-sub-col">
                   <span class="lu-sub">{{ row.label }}</span>
                   <span v-if="row.completion" class="lu-prog">{{ row.completion }}</span>
                   <span v-if="row.shopHitCount" class="lu-shop-pill">店 {{ row.shopHitCount }}</span>
+                  <button
+                    v-if="row.transit"
+                    type="button"
+                    class="lu-transit-toggle"
+                    @click.stop="transitStopped = !transitStopped"
+                  >
+                    {{ transitStopped ? "恢复道中" : "结束道中" }}
+                  </button>
                 </span>
                 <div class="lu-ops">
                   <span
-                    v-for="m in row.members"
-                    :key="m.charId"
-                    class="lu-op"
-                    :class="{
-                      elite: m.elite,
-                      req: m.required,
-                      banned: isLiveCharBanned(m.charId),
-                      owned: row.tracks[m.charId]?.status === 'done',
-                      partial: row.tracks[m.charId]?.status === 'partial',
-                      'in-shop': row.tracks[m.charId]?.inShop,
-                    }"
-                    :title="lineupCharTipOf(m.charId, m.required, m.elite, row.tracks[m.charId])"
+                    v-for="(section, i) in row.sections"
+                    :key="i"
+                    :class="section.group ? ['lu-mgroup', { done: section.group.done }] : 'lu-members'"
                   >
-                    <span class="lu-op-face">
-                      <img
-                        v-if="!badAvatars.has(m.charId)"
-                        :src="`/avatar/${m.charId}.png`"
-                        alt=""
-                        loading="lazy"
-                        @error="markAvatarMissing(m.charId)"
-                      />
-                      <span v-else class="lu-op-init">{{
-                        unitInitial(lineupCharNameOf(m.charId))
-                      }}</span>
-                    </span>
-                    <span class="lu-op-name">{{ lineupCharNameOf(m.charId) }}</span>
-                    <i v-if="row.tracks[m.charId]?.inShop" class="lu-tag shop">店</i>
-                    <i v-if="row.tracks[m.charId]?.status === 'done'" class="lu-tag done">✓</i>
-                    <i
-                      v-else-if="row.tracks[m.charId]?.status === 'partial' && row.tracks[m.charId]?.owned"
-                      class="lu-tag part"
-                    >
-                      ×{{ row.tracks[m.charId]!.owned!.normal }}
-                    </i>
-                    <i
-                      v-if="m.required && row.tracks[m.charId]?.status !== 'done'"
-                      class="lu-tag req"
-                    >
-                      必
-                    </i>
-                    <i v-if="isLiveCharBanned(m.charId)" class="lu-tag ban">禁</i>
-                  </span>
-
-                  <span
-                    v-for="(mg, gi) in row.groups"
-                    :key="`lmg-${gi}`"
-                    class="lu-mgroup"
-                    :class="{ done: activeLineupProgress?.groups[gi]?.done }"
-                  >
-                    <em class="lu-mg-h" :class="{ done: activeLineupProgress?.groups[gi]?.done }">
-                      任{{ mg.need }}<template v-if="activeLineupProgress?.active">
-                        {{ activeLineupProgress.groups[gi]?.got ?? 0 }}/{{
-                          activeLineupProgress.groups[gi]?.need ?? mg.need
-                        }}{{ activeLineupProgress.groups[gi]?.done ? "✓" : "" }}
-                      </template>
+                    <em v-if="section.group" class="lu-mg-h" :class="{ done: section.group.done }">
+                      任选 <template v-if="activeLineupProgress?.active">{{ section.group.got }}/</template>{{
+                        section.group.need
+                      }}{{ section.group.done ? "✓" : "" }}
                     </em>
-                    <span
-                      v-for="m in mg.members"
+                    <button
+                      v-for="m in section.members"
                       :key="m.charId"
+                      type="button"
                       class="lu-op"
                       :class="{
                         elite: m.elite,
+                        req: m.required,
                         banned: isLiveCharBanned(m.charId),
-                        owned: activeLineupProgress?.groups[gi]?.members[m.charId]?.status === 'done',
-                        partial:
-                          activeLineupProgress?.groups[gi]?.members[m.charId]?.status === 'partial',
-                        'in-shop': activeLineupProgress?.groups[gi]?.members[m.charId]?.inShop,
+                        owned: section.tracks[m.charId].status === 'done',
+                        partial: section.tracks[m.charId].status === 'partial',
+                        'in-shop': section.tracks[m.charId].inShop,
+                        stopped: section.tracks[m.charId].stopped,
                       }"
-                      :title="
-                        lineupCharTipOf(
-                          m.charId,
-                          false,
-                          m.elite,
-                          activeLineupProgress?.groups[gi]?.members[m.charId],
-                        )
+                      :title="lineupCharTipOf(m.charId, m.required, m.elite, section.tracks[m.charId])"
+                      :aria-label="`本局停追 ${lineupCharNameOf(m.charId)}`"
+                      :aria-pressed="section.tracks[m.charId].stopped"
+                      :disabled="row.transit && transitStopped"
+                      @click.stop="
+                        stoppedCharIds.has(m.charId)
+                          ? stoppedCharIds.delete(m.charId)
+                          : stoppedCharIds.add(m.charId)
                       "
                     >
                       <span class="lu-op-face">
@@ -6434,32 +6443,20 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                         }}</span>
                       </span>
                       <span class="lu-op-name">{{ lineupCharNameOf(m.charId) }}</span>
-                      <i
-                        v-if="activeLineupProgress?.groups[gi]?.members[m.charId]?.inShop"
-                        class="lu-tag shop"
-                      >
-                        店
+                      <i v-if="section.tracks[m.charId].inShop" class="lu-tag shop">店</i>
+                      <i v-if="section.tracks[m.charId].stopped" class="lu-tag stopped">停</i>
+                      <i v-if="section.tracks[m.charId].status === 'done'" class="lu-tag done">✓</i>
+                      <i v-else-if="section.tracks[m.charId].status === 'partial'" class="lu-tag part">
+                        ×{{ section.tracks[m.charId].owned!.normal }}
                       </i>
-                      <i
-                        v-if="
-                          activeLineupProgress?.groups[gi]?.members[m.charId]?.status === 'done'
-                        "
-                        class="lu-tag done"
-                      >
-                        ✓
-                      </i>
-                      <i
-                        v-else-if="
-                          activeLineupProgress?.groups[gi]?.members[m.charId]?.status ===
-                            'partial' &&
-                          activeLineupProgress.groups[gi]?.members[m.charId]?.owned
-                        "
-                        class="lu-tag part"
-                      >
-                        ×{{ activeLineupProgress.groups[gi]!.members[m.charId]!.owned!.normal }}
+                      <i v-if="m.required && section.tracks[m.charId].status !== 'done'" class="lu-tag req">
+                        必
                       </i>
                       <i v-if="isLiveCharBanned(m.charId)" class="lu-tag ban">禁</i>
-                    </span>
+                      <i v-if="liveLineupCompetition.has(m.charId)" class="lu-tag competition">
+                        争{{ liveLineupCompetition.get(m.charId)!.length }}
+                      </i>
+                    </button>
                   </span>
                 </div>
               </div>
@@ -13170,9 +13167,16 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   color: #ebd08f;
 }
 .lu-sec {
+  --lu-shop-color: #1be0b0;
   display: flex;
   align-items: flex-start;
   gap: 5px;
+}
+.lu-sec.transit {
+  --lu-shop-color: #62b5ff;
+}
+.lu-members {
+  display: contents;
 }
 .lu-sub {
   flex: none;
@@ -13221,13 +13225,26 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 .lu-op {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
   gap: 3px;
   padding: 1px 4px 1px 2px;
   border: 1px solid rgba(255, 255, 255, 0.11);
   border-radius: 3px;
   background: rgba(255, 255, 255, 0.04);
+  font: inherit;
   font-size: 9.5px;
   color: var(--ak-text);
+  cursor: pointer;
+}
+.lu-op:disabled {
+  cursor: default;
+}
+.lu-op:not(:disabled):hover,
+.lu-transit-toggle:hover {
+  outline: 1px solid rgba(255, 255, 255, 0.7);
+}
+.lu-op.stopped {
+  border-style: dashed;
 }
 .lu-op.elite {
   border-color: rgba(242, 182, 46, 0.65);
@@ -13241,10 +13258,19 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   border-color: rgba(242, 182, 46, 0.72);
   background: rgba(242, 182, 46, 0.1);
 }
+/* 同级沿用预设顺序。任选组整体前移，组内标题始终在成员前。 */
+.lu-mgroup:has(.lu-op.in-shop),
 .lu-op.in-shop {
-  border-color: #1be0b0;
-  background: rgba(14, 221, 168, 0.18);
-  box-shadow: 0 0 0 1px rgba(14, 221, 168, 0.35);
+  order: -1;
+}
+.lu-op.req.in-shop {
+  --lu-shop-color: #ffc345;
+  order: -2;
+}
+.lu-op.in-shop {
+  border-color: var(--lu-shop-color);
+  background: color-mix(in srgb, var(--lu-shop-color) 18%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--lu-shop-color) 45%, transparent);
   opacity: 1;
 }
 .lu-op.banned {
@@ -13266,13 +13292,23 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 .lu-shop-pill {
   padding: 0 3px;
   border-radius: 2px;
-  background: rgba(14, 221, 168, 0.24);
-  border: 1px solid rgba(14, 221, 168, 0.65);
-  color: #79f7d6;
+  background: color-mix(in srgb, var(--lu-shop-color) 24%, transparent);
+  border: 1px solid color-mix(in srgb, var(--lu-shop-color) 65%, transparent);
+  color: color-mix(in srgb, var(--lu-shop-color) 55%, white);
   font-size: 8px;
   font-weight: 700;
   line-height: 1.3;
   font-variant-numeric: tabular-nums;
+}
+.lu-transit-toggle {
+  padding: 2px 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(98, 181, 255, 0.5);
+  background: rgba(98, 181, 255, 0.12);
+  color: #a4d4ff;
+  font: inherit;
+  font-size: 9px;
+  cursor: pointer;
 }
 .lu-op-face {
   width: 18px;
@@ -13294,12 +13330,14 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   color: var(--ak-dim-2);
 }
 .lu-op-name {
+  min-width: 0;
   max-width: 72px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .lu-tag {
+  flex: none;
   font-style: normal;
   font-size: 8px;
   line-height: 1.25;
@@ -13315,9 +13353,17 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   color: #e89b92;
 }
 .lu-tag.shop {
-  background: rgba(14, 221, 168, 0.28);
-  color: #84fae0;
+  background: color-mix(in srgb, var(--lu-shop-color) 28%, transparent);
+  color: color-mix(in srgb, var(--lu-shop-color) 50%, white);
   font-weight: 700;
+}
+.lu-tag.stopped {
+  background: rgba(195, 202, 215, 0.18);
+  color: #d1d5db;
+}
+.lu-tag.competition {
+  background: rgba(234, 130, 105, 0.2);
+  color: #ffb59e;
 }
 .lu-tag.done {
   background: rgba(46, 204, 138, 0.24);
@@ -13331,6 +13377,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 }
 .lu-mgroup {
   display: inline-flex;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 3px;
@@ -13343,6 +13390,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   background: rgba(24, 118, 78, 0.08);
 }
 .lu-mg-h {
+  order: -2;
   font-style: normal;
   font-size: 8.5px;
   color: #e4bd73;

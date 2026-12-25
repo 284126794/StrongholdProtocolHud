@@ -6933,6 +6933,15 @@ check(
       /\btransit\b/.test(hudSrc) &&
       !/ADR-0248/.test(lineupTabTpl + liveLineupBlock),
   );
+  check(
+    "实况窗商店优先级、停追与同名竞争接线（ADR-0249）",
+    /\.lu-op\.req\.in-shop\s*\{[^}]*order:\s*-2/.test(hudSrc) &&
+      /\.lu-sec\.transit\s*\{[^}]*--lu-shop-color/.test(hudSrc) &&
+      /buildLineupCompetitionMap/.test(hudSrc) &&
+      /stoppedCharIds/.test(liveLineupBlock) && /transitStopped/.test(liveLineupBlock) &&
+      /结束道中/.test(liveLineupBlock) && /恢复道中/.test(liveLineupBlock) &&
+      /争/.test(liveLineupBlock) && !/ADR-0249/.test(liveLineupBlock),
+  );
 }
 
 // ── 棋子图鉴按本局禁用干员打叉禁点与隐藏切换（ADR-0245）──
@@ -7270,9 +7279,10 @@ check(
   );
 }
 
-// ── 预设导入导出、首领/特训条件与实况窗追牌商店高亮（ADR-0247 / ADR-0248）──
+// ── 预设导入导出、首领/特训条件与实况窗追牌商店高亮（ADR-0247～0249）──
 {
   const {
+    buildLineupCompetitionMap,
     buildLineupOwnedMap,
     buildLiveShopCharMap,
     encodeLineupShareCode,
@@ -7450,10 +7460,14 @@ check(
       mkPiece("ch_lisa_n", 13, "char_lisa", "铃兰", false),
       mkPiece("ch_vigil_n", 14, "char_vigil", "伺夜", false),
       mkPiece("ch_alt_n", 15, "char_alt", "备选干员", false),
+      mkPiece("chess_char_5_diy1_a", 16, null, null, false),
     ],
     trapChesses: [],
     operators: [],
-    players: [],
+    players: [
+      { index: 2, diy: [{ chessId: "chess_char_5_diy1_a", charId: "char_judge" }] },
+      { index: 3, diy: [{ chessId: "chess_char_5_diy1_a", charId: "char_vigil" }] },
+    ],
   });
   const ownedMap = buildLineupOwnedMap(
     [
@@ -7601,7 +7615,87 @@ check(
     JSON.stringify(progress),
   );
 
-  // 5) UI 接线与 ADR-0063 边界
+  // 5) 同一干员在最终阵容与道中同时出现，任选组还差一人。
+  const targets = {
+    ...trackPreset,
+    memberGroups: [{ ...trackPreset.memberGroups[0], need: 2 }],
+    transitMembers: transitPreset.transitMembers,
+  };
+  const stopped = trackLineupProgress(targets, {
+    ...prep,
+    stoppedCharIds: new Set(["char_lapp", "char_judge", "char_vigil", "char_alt"]),
+  });
+  const skipAlt = { ...prep, stoppedCharIds: new Set(["char_alt"]) };
+  const transitOff = trackLineupProgress(targets, { ...skipAlt, transitStopped: true });
+  const transitOn = trackLineupProgress(targets, { ...skipAlt, transitStopped: false });
+  const resumed = trackLineupProgress(targets, prep);
+  check(
+    "本局停追（ADR-0249）：固定、任选和道中同名干员停止提醒，持有、精锐与成型进度保留",
+    stopped.members.char_judge.stopped && !stopped.members.char_judge.inShop &&
+      stopped.members.char_judge.status === "partial" &&
+      stopped.members.char_lapp.owned?.elite === 1 && stopped.members.char_lapp.status === "done" &&
+      stopped.groups[0].got === 1 && !stopped.groups[0].done &&
+      stopped.groups[0].members.char_alt.stopped && !stopped.groups[0].members.char_alt.inShop &&
+      stopped.transit.char_judge.stopped && !stopped.transit.char_judge.inShop &&
+      stopped.doneCount === 1 && stopped.totalCount === 4 &&
+      stopped.shopHitCount === 0 && stopped.transitShopHitCount === 0,
+  );
+  check(
+    "结束与恢复道中（ADR-0249）：不关闭最终阵容提醒，恢复时保留单人停追，解除后再次亮店",
+    transitOff.transit.char_judge.stopped && !transitOff.transit.char_judge.inShop &&
+      transitOff.transitShopHitCount === 0 && transitOff.members.char_judge.inShop &&
+      transitOn.transit.char_judge.inShop && transitOn.transit.char_alt.stopped &&
+      transitOn.transitShopHitCount === 1 && transitOn.shopHitCount === 1 &&
+      !resumed.groups[0].members.char_alt.stopped && resumed.groups[0].members.char_alt.inShop &&
+      resumed.shopHitCount === 2 && resumed.transitShopHitCount === 2,
+  );
+
+  // 6) 同一自选位由两名队友分别解析，多张同名棋子只算一家。
+  const field = { id: "ch_lapp_n", kind: 0, pos: 1, posKnown: true, inst: 1 };
+  const diy = { ...field, id: "chess_char_5_diy1_a", inst: 2 };
+  const current = { round: 4, chess: [field, diy] };
+  const stacked = [
+    field, diy,
+    { ...field, id: "ch_lapp_g", pos: 0, inst: 3 },
+    { ...field, pos: -2, inst: 4 },
+    { ...field, pos: -1, posKnown: false, inst: 5 },
+    { ...field, id: "ch_lisa_n", kind: 1, inst: 6 },
+  ];
+  const team = {
+    selfIndex: 1,
+    players: [
+      { index: 1, name: "自己", rounds: [current] },
+      { index: 2, name: "甲", rounds: [{ round: 4, chess: stacked }] },
+      { index: 3, name: "乙", chess: [field], rounds: [current] },
+      { index: 4, name: "离线", online: false, rounds: [current] },
+    ],
+  };
+  const status = { round: 4, players: [] };
+  const competition = buildLineupCompetitionMap(team, status, 0, trackResolver);
+  const owners = competition.get("char_lapp");
+  const owner2 = owners?.find((p) => p.index === 2);
+  check(
+    "同名竞争（ADR-0249）：按队友统计，区分场上、备战和未知位置，自选位按人解析",
+    owners?.length === 2 && owners.some((p) => p.index === 3) &&
+      owner2?.name === "甲" && owner2.total === 4 && owner2.elite === 1 &&
+      owner2.field === 1 && owner2.bench === 2 && owner2.total - owner2.field - owner2.bench === 1 &&
+      competition.get("char_judge")?.[0].index === 2 &&
+      competition.get("char_vigil")?.[0].index === 3 &&
+      !competition.has("char_lisa"),
+    JSON.stringify([...competition]),
+  );
+  // 显式传入本机 2 号覆盖记录中的 1 号，其他三名玩家已出局或离线。
+  const left = { round: 4, players: [{ uid: 1, finish: true }, { uid: 3, connect: false }] };
+  const offline = { ...team, players: [{ index: 2, offlineAt: 4, rounds: [current] }] };
+  check(
+    "同名竞争边界（ADR-0249）：排除本机、出局和离线，身份未知或无本回合布阵时不推测",
+    buildLineupCompetitionMap(team, left, 2, trackResolver).size === 0 &&
+      buildLineupCompetitionMap(offline, status, 1, trackResolver).size === 0 &&
+      buildLineupCompetitionMap({ ...team, selfIndex: 0 }, status, 0, trackResolver).size === 0 &&
+      buildLineupCompetitionMap(team, { ...status, round: 5 }, 1, trackResolver).size === 0,
+  );
+
+  // 7) UI 接线与 ADR-0063 边界
   const adr0247 = read("docs/adr", "0247-lineup-transfer-boss-enemy-and-live-tracking.md");
   const lineupTabSrc = read("src", "components", "LineupTab.vue");
   const lineupTabTpl = lineupTabSrc

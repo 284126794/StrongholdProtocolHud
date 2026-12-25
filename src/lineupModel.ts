@@ -11,7 +11,7 @@
  */
 
 import type { ChessResolver } from "./chessIdentity";
-import type { NetPlayer, RecChess, RecShopBuy, RecShopRefresh } from "./liveRounds";
+import type { LiveStatus, NetPlayer, RecChess, Records, RecShopBuy, RecShopRefresh } from "./liveRounds";
 
 /** 预设可选的基础优先级梯度（T0 最高，T3 最低；触发上限降档后实时梯度可继续下探 T4+） */
 export const LINEUP_TIERS = ["T0", "T1", "T2", "T3"] as const;
@@ -820,7 +820,7 @@ export function mergeImportedLineups(
 /** 商店处于可购买窗口的阶段枚举：2 特训备战 / 3 备战 / 103 重开特训备战 */
 export const LINEUP_SHOP_PREP_STATES: ReadonlySet<number> = new Set([2, 3, 103]);
 
-/** 单名干员在我方场上 + 备战区的实时持有统计 */
+/** 一名玩家持有的同名干员统计，站位未知只计持有 */
 export interface LineupOwnedInfo {
   charId: string;
   /** 持有总实例数（初始 + 精锐） */
@@ -829,7 +829,7 @@ export interface LineupOwnedInfo {
   normal: number;
   /** 精锐态实例数 */
   elite: number;
-  /** 上阵数量（`posKnown` 为真时按 `pos > 0` 统计，否则计入上阵） */
+  /** 上阵数量（`posKnown && pos > 0`） */
   field: number;
   /** 备战区数量（`posKnown && pos <= 0`） */
   bench: number;
@@ -852,6 +852,8 @@ export interface LineupMemberTrack {
   charId: string;
   status: LineupMemberTrackStatus;
   owned: LineupOwnedInfo | null;
+  /** 本局单人停追或道中抓卡已结束 */
+  stopped: boolean;
   /** 当前备战商店正好在售且仍需抓取 */
   inShop: boolean;
   shop: LineupShopOffer | null;
@@ -887,7 +889,7 @@ export interface LineupProgress {
 }
 
 /**
- * 从实时我方棋子列表（`RecPlayer.chess`）汇总每名干员的场上 / 备战区 / 初始 / 精锐持有数。
+ * 从一名玩家的棋子列表汇总每名干员的场上 / 备战区 / 初始 / 精锐持有数。
  * 跳过装备 / 法术 / 装置（`kind !== 0`），经 `ChessResolver.chessById` 覆盖自选（DIY）位。
  */
 export function buildLineupOwnedMap(
@@ -912,9 +914,39 @@ export function buildLineupOwnedMap(
     info.total += 1;
     if (entry.golden) info.elite += 1;
     else info.normal += 1;
-    if (c.posKnown && c.pos <= 0) info.bench += 1;
-    else info.field += 1;
+    if (c.posKnown) {
+      if (c.pos > 0) info.field += 1;
+      else info.bench += 1;
+    }
     map.set(entry.charId, info);
+  }
+  return map;
+}
+
+type LineupCompetitor = LineupOwnedInfo & { index: number; name: string | null };
+
+/** 按本回合布阵统计同名干员的持有者，每名队友只占一行（ADR-0249 §3）。 */
+export function buildLineupCompetitionMap(
+  records: Records | null | undefined,
+  status: LiveStatus | null | undefined,
+  selfIndex: number,
+  resolver: Pick<ChessResolver, "chessById">,
+): Map<string, LineupCompetitor[]> {
+  const map = new Map<string, LineupCompetitor[]>();
+  if (!records || !status || status.round <= 0) return map;
+  const self = selfIndex || records.selfIndex;
+  if (self <= 0) return map;
+  for (const p of records.players) {
+    if (p.index <= 0 || p.index === self || p.online === false || p.offlineAt) continue;
+    const player = status.players.find((s) => s.uid === p.index);
+    if (player?.finish || player?.connect === false) continue;
+    const current = p.rounds.find((r) => r.round === status.round);
+    if (!current) continue;
+    for (const [charId, info] of buildLineupOwnedMap(current.chess, p.index, resolver)) {
+      const owners = map.get(charId) ?? [];
+      owners.push({ ...info, index: p.index, name: p.name });
+      map.set(charId, owners);
+    }
   }
   return map;
 }
@@ -982,13 +1014,15 @@ function memberStatusOf(
   return "done";
 }
 
-/** 计算一套预设在当前实时对局中的追牌与商店出货高亮状态（ADR-0247 §3、ADR-0248） */
+/** 计算一套预设在当前实时对局中的追牌与商店出货高亮状态（ADR-0247 §3、ADR-0248、ADR-0249） */
 export function trackLineupProgress(
   preset: LineupPreset,
   input: {
     owned: ReadonlyMap<string, LineupOwnedInfo>;
     shop: ReadonlyMap<string, LineupShopOffer>;
     bannedCharIds?: ReadonlySet<string> | null;
+    stoppedCharIds?: ReadonlySet<string>;
+    transitStopped?: boolean;
     active: boolean;
   },
 ): LineupProgress {
@@ -1000,15 +1034,17 @@ export function trackLineupProgress(
   let doneCount = 0;
   let totalCount = 0;
 
-  function trackMember(m: LineupMember): LineupMemberTrack {
+  function trackMember(m: LineupMember, stopAll = false): LineupMemberTrack {
     const own = active ? owned.get(m.charId) ?? null : null;
     const status = memberStatusOf(own, m.elite);
     const offer = active ? shop.get(m.charId) ?? null : null;
+    const stopped = stopAll || Boolean(input.stoppedCharIds?.has(m.charId));
     return {
       charId: m.charId,
       status,
       owned: own,
-      inShop: Boolean(offer && !bannedCharIds?.has(m.charId) && status !== "done"),
+      stopped,
+      inShop: Boolean(offer && !stopped && !bannedCharIds?.has(m.charId) && status !== "done"),
       shop: offer,
     };
   }
@@ -1024,7 +1060,7 @@ export function trackLineupProgress(
   }
 
   for (const m of preset.transitMembers) {
-    const track = trackMember(m);
+    const track = trackMember(m, input.transitStopped);
     transit[m.charId] = track;
     if (track.inShop) transitShopHitCount += 1;
   }
@@ -1033,32 +1069,19 @@ export function trackLineupProgress(
     const need = Math.min(g.members.length, Math.max(1, g.need));
     let got = 0;
     let ownedCount = 0;
-    const rawTracks: LineupMemberTrack[] = [];
+    const gMap: Record<string, LineupMemberTrack> = {};
     for (const m of g.members) {
-      const banned = Boolean(bannedCharIds?.has(m.charId));
-      const own = active ? owned.get(m.charId) ?? null : null;
-      const status: LineupMemberTrackStatus = active ? memberStatusOf(own, m.elite) : "missing";
-      if (!banned && own && own.total > 0) ownedCount += 1;
-      if (!banned && status === "done") got += 1;
-      rawTracks.push({
-        charId: m.charId,
-        status,
-        owned: own,
-        inShop: false,
-        shop: active ? shop.get(m.charId) ?? null : null,
-      });
+      const track = trackMember(m);
+      gMap[m.charId] = track;
+      if (bannedCharIds?.has(m.charId)) continue;
+      if (track.owned && track.owned.total > 0) ownedCount += 1;
+      if (track.status === "done") got += 1;
     }
     const done = active && got >= need;
-    const gMap: Record<string, LineupMemberTrack> = {};
-    for (let i = 0; i < g.members.length; i += 1) {
-      const m = g.members[i];
-      const tr = rawTracks[i];
-      const banned = Boolean(bannedCharIds?.has(m.charId));
-      // 组未凑齐时所有未完成成员在商店都标亮；组已凑齐后仅对已持有但待精锐（partial）的成员标亮
-      const stillWants = !done ? tr.status !== "done" : tr.status === "partial";
-      const inShop = Boolean(active && !banned && stillWants && tr.shop);
-      if (inShop) shopHitIds.add(m.charId);
-      gMap[m.charId] = { ...tr, inShop };
+    for (const track of Object.values(gMap)) {
+      // 组已凑齐后仅提醒已持有但待精锐的成员
+      if (done && track.status !== "partial") track.inShop = false;
+      if (track.inShop) shopHitIds.add(track.charId);
     }
     if (g.members.length > 0) {
       totalCount += 1;

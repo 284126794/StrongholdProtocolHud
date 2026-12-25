@@ -229,6 +229,7 @@
 | [`adr/0246-lineup-ban-screen-conditions-and-ceiling-logic.md`](./adr/0246-lineup-ban-screen-conditions-and-ceiling-logic.md) | ADR-0246：Ban 选阶段干员禁用推导统一、阵容必禁条件与上限降档组合逻辑 | ① 将 `chessDex::resolveBannedChessCharIds` 升级为「服务端个人禁人表 ∪ 禁用盟约规则推导」的单调并集，并作为棋子图鉴、实况窗「阵容推荐」与信息窗「阵容编辑」三处的**唯一本局禁用干员口径**，使选策略 / Ban 选阶段仅读到 10 条禁用盟约时即可立即… |
 | [`adr/0247-lineup-transfer-boss-enemy-and-live-tracking.md`](./adr/0247-lineup-transfer-boss-enemy-and-live-tracking.md) | ADR-0247：阵容预设导入导出、首领与特训条件、实况窗追牌与商店高亮 | 围绕预设阵容全链路补齐三项纯前端能力（不改动 Rust 内存或抓包边界）：① 预设阵容支持整份 JSON 文件与单套/整份文本分享码（`SPH-LU1:`）的导入与导出，导入提供「追加合并」与「覆盖全部」两档并做完整归一化；② 阵容准入与上限降档规则接入「本局最终领袖」与「本局 3 类随机特训敌… |
 | [`adr/0248-lineup-transit-members.md`](./adr/0248-lineup-transit-members.md) | ADR-0248：阵容新增「道中抓卡」干员设置与商店抓取提醒 | `LineupPreset` 新增单一轻量字段 `transitMembers: LineupMember[]`（道中抓卡，不再细分前/中期）。道中抓卡**不参与最终阵容的准入排除与成型计数**，但在对局中同步接入 500 ms 场上/备战区持仓与当前备战商店流水：未禁且尚未达成目标的道中抓卡出… |
+| [`adr/0249-lineup-shop-priority-and-competition.md`](./adr/0249-lineup-shop-priority-and-competition.md) | ADR-0249：商店抓卡优先级、本局停追与同名干员竞争 | 实况窗「阵容推荐」优先突出商店里的必要干员，允许本局停追单名干员或结束道中抓卡，并按本回合布阵显示持有同名干员的队友人数。 |
 
 
 ## guides —— 操作手册
