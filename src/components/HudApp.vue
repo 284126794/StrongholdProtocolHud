@@ -1264,7 +1264,7 @@ const chessAddOptions = computed<BondOption[]>(() =>
     .filter((b) => bondGroupOf(b) !== "core" && !CHESS_ADD_SKIP.has(b.bondId))
     .map((b) => ({ id: b.bondId, name: b.name })),
 );
-/** 本局在棋子图鉴中被禁用的干员集合（服务端个人禁人表优先，未就绪时退回禁用盟约规则推导） */
+/** 图鉴与实况窗共用本局禁用干员，合并盟约规则和个人禁人表。 */
 const chessBannedCharIds = computed<Set<string>>(() =>
   resolveBannedChessCharIds(chessRows.value, {
     bannedBonds: liveBans.value,
@@ -3894,7 +3894,7 @@ watch(
   () => net.value?.endedAt ?? 0,
   (at) => {
     if (!at) return;
-    resetLineupStops();
+    resetLiveMatchSelections();
     const cur = run.value;
     const dirty =
       cur.bossId !== null ||
@@ -3923,7 +3923,7 @@ watch(
   () => live.value?.endedSeq ?? 0,
   (n, prev) => {
     if (!n || n === prev) return;
-    resetLineupStops();
+    resetLiveMatchSelections();
     void api.logMark(`[run] ${GROUP} 清场（endedSeq ${prev}→${n}）`);
     run.value = emptyHudRun();
     persist("清场-endedSeq");
@@ -5216,7 +5216,7 @@ watch([live, acEnemies, netScene], () => {
   // 只靠内存的 `battleSig` 不够 —— 没提权读不了内存时那一份是空的（ADR-0059 的三级来源）。
   const seed = nt?.stageSeed ?? 0;
   if (seed && seed !== netSeed.value) {
-    if (netSeed.value) resetLineupStops();
+    if (netSeed.value) resetLiveMatchSelections();
     netSeed.value = seed;
     if (next.bountyKeys.length) {
       next = { ...next, bountyKeys: [] };
@@ -5301,7 +5301,7 @@ watch([live, acEnemies, netScene], () => {
   }
 });
 
-// ---- 盟约：看板分「可用 / 禁用」两半（ADR-0168）。禁用集由抓包 / 内存给，HUD 里没有手点 ----
+// ---- 盟约：看板分「可用 / 禁用」两半（ADR-0168），点开查看成员禁用情况（ADR-0250）----
 /**
  * 本局**禁用集**：记录板抄的那份（`HudRun.bannedBonds`）优先，其次抓包 `300`，再退内存。
  *
@@ -5342,6 +5342,43 @@ const bannedCount = computed(() => bannedGroups.value.reduce((n, g) => n + g.ite
 // 所以正文里那句被换成「（每层 +0.9%）」这类增量，谁看都是自己那一层能对上的说法。
 /** 盟约 id → 表中那一条（悬停按 id 查 `effectDesc`） */
 const bondById = computed(() => new Map(bonds.value.map((b) => [b.bondId, b])));
+
+// 实况窗盟约详情只套当前盟约筛选，独立于信息窗的筛选与「隐藏已禁」。
+const bondDetailId = ref("");
+const bondDetailReady = computed(
+  () => !IS_OBS && bondsReady.value && !seasonMismatch.value && chessRows.value.length > 0,
+);
+const bondDetail = computed(() => {
+  const id = bondDetailId.value;
+  if (!id || !bondDetailReady.value || shut("bonds") || !liveCardOn("bonds")) return null;
+  const bond = bondById.value.get(id);
+  if (!bond || !bondRows.value.some((g) => g.items.includes(bond))) return null;
+  const core = bondGroupOf(bond) === "core";
+  const rows = filterChessRows(chessRows.value, {
+    tier: 0,
+    cores: core ? [id] : [],
+    adds: core ? [] : [id],
+    noCore: false,
+  });
+  const available: typeof rows = [];
+  const banned: typeof rows = [];
+  for (const row of rows) {
+    const members = chessBannedCharIds.value.has(row.charId) ? banned : available;
+    members.push(row);
+  }
+  return {
+    bond,
+    total: rows.length,
+    groups: [
+      { label: "未禁", banned: false, members: available },
+      { label: "已禁", banned: true, members: banned },
+    ],
+  };
+});
+watch(bondDetail, (detail) => {
+  if (!detail) bondDetailId.value = "";
+});
+
 /** 这条盟约带数值的效果正文；表里查不到（新赛季 / 表没加载到）就返回空串，不编。 */
 function bondEffectOf(id: string): string {
   const b = bondById.value.get(id);
@@ -5526,7 +5563,8 @@ const liveLineupTrackingActive = computed(() =>
 const stoppedCharIds = ref(new Set<string>());
 const transitStopped = ref(false);
 
-function resetLineupStops() {
+function resetLiveMatchSelections() {
+  bondDetailId.value = "";
   stoppedCharIds.value.clear();
   transitStopped.value = false;
 }
@@ -6137,8 +6175,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         </div>
       </section>
 
-      <!-- ② 盟约：**可用 / 禁用两半**，块头右端切换（用户 2026-12-11）。禁用集由抓包 / 内存给，
-           HUD 不再手点。块头本身仍可点折叠，折叠交给右端那枚箭头。 -->
+      <!-- ② 盟约：块头切换可用与禁用，点击盟约查看本局成员。 -->
       <section v-if="showsHere('bonds') && liveCardOn('bonds')" class="hud-bonds ia-section">
         <div class="st-bh" :class="{ shut: shut('bonds') }" @click="toggleLiveBlock('bonds')">
           <b>盟约</b>
@@ -6183,20 +6220,64 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 {{ g.title }}
               </span>
               <span class="bond-items">
-                <span
+                <component
+                  :is="bondDetailReady ? 'button' : 'span'"
                   v-for="b in g.items"
                   :key="b.bondId"
+                  :type="bondDetailReady ? 'button' : undefined"
                   class="bond"
                   :class="{ banned: bondShow === 'banned' }"
                   :title="bondTipOf(b.bondId, b.name, bondShow === 'banned' ? 'banned' : undefined)"
+                  :aria-expanded="bondDetailReady ? bondDetailId === b.bondId : undefined"
+                  @click.stop="bondDetailReady && (bondDetailId = bondDetailId === b.bondId ? '' : b.bondId)"
                 >
                   <span v-if="hasHudIcon('bond', b.iconId)" class="bond-disc">
                     <HudIcon kind="bond" :name="b.iconId" :size="18" :transform="bondGlyphTransform(b.bondId)" />
                   </span>
                   {{ b.name }}
-                </span>
+                </component>
                 <span v-if="!g.items.length" class="hud-empty">{{ bondShow === "usable" ? "全部被禁" : "全部可用" }}</span>
               </span>
+            </div>
+            <div v-if="bondDetail" :key="bondDetailId" class="bond-detail">
+              <div class="bond-detail-head">
+                <strong>{{ bondDetail.bond.name }}</strong>
+                <button type="button" class="st-seg-btn bond-detail-close" @click="bondDetailId = ''">
+                  关闭
+                </button>
+              </div>
+              <p v-if="!bondDetail.total" class="hud-empty">暂无关联干员</p>
+              <template v-else>
+                <div
+                  v-for="group in bondDetail.groups"
+                  :key="group.label"
+                  class="bond-detail-group"
+                  :class="{ banned: group.banned }"
+                >
+                  <b>{{ group.label }} {{ group.members.length }}</b>
+                  <div v-if="group.members.length" class="bond-members">
+                    <span
+                      v-for="row in group.members"
+                      :key="row.charId"
+                      class="bond-member"
+                      :title="row.charName"
+                    >
+                      <span class="bd-face" aria-hidden="true">
+                        <img
+                          v-if="!badAvatars.has(row.charId)"
+                          :src="`/avatar/${row.charId}.png`"
+                          alt=""
+                          loading="lazy"
+                          @error="markAvatarMissing(row.charId)"
+                        />
+                        <span v-else>{{ unitInitial(row.charName) }}</span>
+                      </span>
+                      <span class="bd-name">{{ row.charName }}</span>
+                      <small v-if="row.pieces.every((p) => p.isHidden)">非售</small>
+                    </span>
+                  </div>
+                </div>
+              </template>
             </div>
           </template>
         </div>
@@ -9809,6 +9890,78 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
     var(--disc-rim) 93%,
     transparent 100%
   );
+}
+
+.hud-bonds button.bond {
+  font-family: inherit;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.hud-bonds button.bond:hover,
+.hud-bonds button.bond[aria-expanded="true"] {
+  background: rgba(216, 176, 113, 0.12);
+  outline: 1px solid var(--ak-gold-dim);
+}
+.hud-bonds button.bond[aria-expanded="true"] {
+  outline-color: var(--ak-gold);
+}
+.bond-detail {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--ak-gold-dim);
+  font-size: calc(10px * var(--lv-fs-body));
+}
+.bond-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ak-gold);
+  font-size: calc(11px * var(--lv-fs-title));
+}
+.bond-detail-close {
+  border-color: var(--ak-gold-dim);
+  color: var(--ak-text);
+}
+.bond-detail-group {
+  margin-top: 3px;
+}
+.bond-detail-group > b {
+  color: #7ee8ba;
+  font-variant-numeric: tabular-nums;
+}
+.bond-detail-group.banned > b {
+  color: #f3a6a6;
+}
+.bond-members {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(7.5em, 100%), 1fr));
+  gap: 3px;
+  max-height: 126px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.bond-member {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+.bond-member .bd-face {
+  width: 2em;
+  height: 2em;
+}
+.bond-member:has(small) {
+  grid-column: 1 / -1;
+}
+.bond-member small {
+  flex: none;
+  color: var(--ak-dim-2);
+}
+.bond-detail-group.banned .bd-face {
+  filter: grayscale(1);
+}
+.bond-detail-group.banned .bd-name {
+  text-decoration: line-through;
 }
 
 /* 滚动条也换成方舟的：细、金、直角 */

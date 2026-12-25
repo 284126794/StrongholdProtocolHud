@@ -962,6 +962,16 @@ check(
       /\.hud-bonds \.bond\.banned \.bond-disc \{[\s\S]{0,320}?--disc-fill: #2c403b;/.test(hudSrc) &&
       adr.includes("ADR-0168"),
   );
+  const bondCard = hudSrc.slice(
+    hudSrc.indexOf('class="hud-bonds ia-section"'),
+    hudSrc.indexOf('class="hud-lineup ia-section"'),
+  );
+  check(
+    "实况窗盟约（ADR-0250）：逐项展开成员禁用详情，保留盟约效果悬停",
+    /:aria-expanded=/.test(bondCard) && /@click[^=]*="[^"]*b\.bondId/.test(bondCard) &&
+      /class="bond-detail"/.test(bondCard) && /:title="bondTipOf\(/.test(bondCard) &&
+      /chessBannedCharIds\.value\.has\(/.test(hudSrc),
+  );
 }
 check(
   "拖动柄就是首卡块头：整条可拖，折叠让给右侧那枚按钮（ADR-0098 / ADR-0100）",
@@ -6981,6 +6991,7 @@ check(
   const sampleRows = groupChess([
     mkChess("char_kjerag", "单核谢拉格", 3, ["kjeragShip", "steadShip"]),
     mkChess("char_dual", "双核谢炎", 4, ["kjeragShip", "yanShip"]),
+    { ...mkChess("char_dual", "双核谢炎", 5, ["kjeragShip", "yanShip"]), isGolden: true },
     mkChess("char_nocore_all", "无核全禁", 2, ["steadShip", "preciShip"]),
     mkChess("char_nocore_part", "无核半禁", 2, ["steadShip", "raidShip"]),
     mkChess("char_special", "特殊盟约", 3, ["steadShip", "emptyShip"]),
@@ -7045,6 +7056,25 @@ check(
       hiddenOut.length === sampleRows.length - 2 &&
       !hiddenOut.some((r) => r.charId === "char_dual" || r.charId === "char_kjerag"),
     JSON.stringify([...fromUnion]),
+  );
+
+  // 实况窗按单条盟约查看全部成员，盟约与干员的禁用状态分别判断。
+  const allMembers = { tier: 0, cores: [], adds: [], noCore: false };
+  const kjerag = filterChessRows(sampleRows, { ...allMembers, cores: ["kjeragShip"] });
+  const yan = filterChessRows(sampleRows, { ...allMembers, cores: ["yanShip"] });
+  const stead = filterChessRows(sampleRows, { ...allMembers, adds: ["steadShip"] });
+  check(
+    "实况盟约成员（ADR-0250）：合并多阶、精锐，保留非售，主要和附加盟约逐人判禁",
+    kjerag.length === 3 && kjerag.some((r) => r.charId === "char_hidden") &&
+      kjerag.filter((r) => isChessRowBanned(r, byBonds)).length === 1 &&
+      stead.length === 4 && stead.filter((r) => isChessRowBanned(r, byBonds)).length === 2 &&
+      filterChessRows(sampleRows, { ...allMembers, adds: ["suntShip"] }).length === 0,
+  );
+  check(
+    "实况盟约成员（ADR-0250）：可用盟约里的双核心干员随本席禁人表更新",
+    yan.length === 1 && yan[0].charId === "char_dual" && yan[0].pieces.length === 2 &&
+      !isChessRowBanned(yan[0], byBonds) && isChessRowBanned(yan[0], fromUnion) &&
+      kjerag.filter((r) => isChessRowBanned(r, fromUnion)).length === 2,
   );
 
   // 4) UI 接线、点击拦截、详情自动关闭与 ADR-0063 边界
