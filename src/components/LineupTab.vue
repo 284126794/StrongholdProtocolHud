@@ -2,8 +2,8 @@
 /**
  * 信息窗「阵容编辑」页（ADR-0244）：
  *   · 列表态：展示已保存的预设阵容（顺序可上移 / 下移、复制、编辑、两步删除），
- *     对局已识别禁用信息时同步标出每套阵容的本局状态（可用 / 降档 / 已排除）；
- *   · 编辑态：设置名称、优先级梯度（T0~T3）、必需盟约与盟约任选组、
+ *     对局已识别禁用信息时同步标出每套阵容的本局状态（可用 / 降档 / 扣分 / 已排除）；
+ *   · 编辑态：设置名称、优先级梯度或分数、必需盟约与盟约任选组、
  *     干员需求与干员任选组、道中抓卡、上限变化降档规则、推荐开局策略与运营思路文本。
  *
  * 文案遵循 ADR-0063：只保留状态与数据标签，不写操作引导或内部 ID。
@@ -19,14 +19,18 @@ import {
   encodeLineupShareCode,
   exportLineupsJson,
   formatExclusionSummary,
-  formatTriggeredCeiling,
+  formatLineupChanges,
+  LINEUP_POINTS_PER_TIER,
   LINEUP_TIERS,
   parseLineupsImport,
+  tierScoreOf,
   type EvaluatedLineup,
+  type LineupBondGroup,
   type LineupCeilingCombine,
   type LineupCeilingMatch,
   type LineupCeilingRule,
   type LineupMember,
+  type LineupMemberGroup,
   type LineupPreset,
   type LineupTier,
 } from "../lineupModel";
@@ -43,6 +47,7 @@ export interface LineupBossOption {
 const props = defineProps<{
   lineups: readonly LineupPreset[];
   evaluated: readonly EvaluatedLineup[];
+  scoreMode: boolean;
   banReady: boolean;
   bannedBonds: readonly string[];
   bannedCharIds: ReadonlySet<string> | null;
@@ -157,33 +162,21 @@ function bandTipOf(band: Band): string {
   return desc ? `${head}\n${desc}` : head;
 }
 
-const evalById = computed(() => new Map(props.evaluated.map((e) => [e.preset.id, e])));
+const nameLookup = {
+  bondName: bondNameOf,
+  charName: charNameOf,
+  bossName: bossNameOf,
+  enemyTypeName: enemyTypeNameOf,
+};
 
-function exclusionOf(ev: EvaluatedLineup): string {
-  return formatExclusionSummary(ev, {
-    bondName: bondNameOf,
-    charName: charNameOf,
-    bossName: bossNameOf,
-    enemyTypeName: enemyTypeNameOf,
+const lineupCards = computed(() => {
+  const evalById = new Map(props.evaluated.map((e) => [e.preset.id, e]));
+  return props.lineups.map((p) => {
+    const ev = props.banReady ? evalById.get(p.id) : undefined;
+    const changes = ev && !ev.excluded ? formatLineupChanges(ev, nameLookup, props.scoreMode) : [];
+    return { p, ev, changes };
   });
-}
-
-function ceilingTriggerText(ev: EvaluatedLineup): string {
-  const text = ev.triggeredCeilings
-    .map((tc) =>
-      formatTriggeredCeiling(tc, {
-        bondName: bondNameOf,
-        charName: charNameOf,
-        bossName: bossNameOf,
-        enemyTypeName: enemyTypeNameOf,
-      }),
-    )
-    .join("；");
-  if (ev.triggeredCeilings.length > 1 && ev.preset.ceilingCombine === "max") {
-    return `${text}（不叠加共 -${ev.totalDrop}档）`;
-  }
-  return text;
-}
+});
 
 function ceilingRuleSummary(r: LineupCeilingRule): string {
   const missing = [...r.bondIds.map(bondNameOf), ...r.charIds.map(charNameOf)];
@@ -201,7 +194,10 @@ function ceilingRuleSummary(r: LineupCeilingRule): string {
     const allMulti = isAll && encountered.length > 1;
     segs.push(`${allMulti ? "同遇" : "遇"} ${encountered.join(allMulti ? " + " : " / ")}`);
   }
-  const head = `${segs.join(" · ")} → -${r.drop}档`;
+  const change = props.scoreMode
+    ? `${-(r.penalty ?? r.drop * LINEUP_POINTS_PER_TIER)}分`
+    : `-${r.drop}档`;
+  const head = `${segs.join(" · ")} → ${change}`;
   return r.note ? `${head}（${r.note}）` : head;
 }
 
@@ -336,6 +332,72 @@ function isCharBanned(charId: string): boolean {
 // ── 编辑态本地副本 ──
 const form = ref<LineupPreset>(createEmptyLineupPreset("draft"));
 
+interface ScoreLimit {
+  key: string;
+  label: string;
+  group?: LineupBondGroup | LineupMemberGroup;
+}
+
+// 只列已选限制。任选组的分值跟随组对象，删除前一组不会改变后一组的扣分。
+const scoreLimits = computed(() => {
+  const p = form.value;
+  const rows: ScoreLimit[] = [
+    ...p.requiredBonds.map((id) => ({ key: `requiredBonds:${id}`, label: `必需盟约 · ${bondNameOf(id)}` })),
+    ...p.requireBannedBonds.map((id) => ({ key: `requireBannedBonds:${id}`, label: `必禁盟约 · ${bondNameOf(id)}` })),
+    ...p.requireBannedChars.map((id) => ({ key: `requireBannedChars:${id}`, label: `必禁干员 · ${charNameOf(id)}` })),
+    ...p.avoidBossIds.map((id) => ({ key: `avoidBossIds:${id}`, label: `忌遇首领 · ${bossNameOf(id)}` })),
+    ...p.avoidEnemyTypes.map((id) => ({ key: `avoidEnemyTypes:${id}`, label: `忌遇特训 · ${enemyTypeNameOf(id)}` })),
+  ];
+  for (const m of p.members) {
+    if (m.required) rows.push({ key: `members:${m.charId}`, label: `必要干员 · ${charNameOf(m.charId)}` });
+  }
+  p.bondGroups.forEach((group, i) => {
+    if (!group.bondIds.length) return;
+    rows.push({
+      key: `bondGroups:${i}`,
+      label: `盟约任选组 #${i + 1} · ${group.bondIds.map(bondNameOf).join("/")} 少于${group.need}个`,
+      group,
+    });
+  });
+  p.memberGroups.forEach((group, i) => {
+    if (group.required === false || !group.members.length) return;
+    rows.push({
+      key: `memberGroups:${i}`,
+      label: `干员任选组 #${i + 1} · ${group.members.map((m) => charNameOf(m.charId)).join("/")} 少于${group.need}人`,
+      group,
+    });
+  });
+  return rows.map((row) => ({
+    ...row,
+    penalty: row.group ? row.group.penalty : p.penalties?.[row.key],
+  }));
+});
+
+function setLimitPenalty(limit: ScoreLimit, penalty?: number) {
+  if (limit.group) limit.group.penalty = penalty;
+  else if (penalty === undefined) delete form.value.penalties?.[limit.key];
+  else (form.value.penalties ??= {})[limit.key] = penalty;
+}
+
+// 在梯度制下反选条件或取消必要时也清掉旧分值。
+watch(scoreLimits, (current, previous) => {
+  const active = new Set(current.map((item) => item.group ?? item.key));
+  for (const item of previous) {
+    if (item.penalty !== undefined && !active.has(item.group ?? item.key)) setLimitPenalty(item);
+  }
+});
+
+// 限制扣分框清空后仍可继续输入，失焦后显示默认扣分。
+const blankPenaltyKey = ref("");
+function scoreInput(event: Event, limitKey?: string): number | undefined {
+  const input = event.target as HTMLInputElement;
+  if (limitKey) blankPenaltyKey.value = input.value ? "" : limitKey;
+  if (!input.value) return undefined;
+  const value = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(input.valueAsNumber)));
+  if (input.value !== String(value)) input.value = String(value);
+  return value;
+}
+
 /**
  * 当前干员池点击的目标去向：
  *   - `{ kind: "main" }` → 阵容固定干员 `form.members`
@@ -382,6 +444,7 @@ watch(
   (d) => {
     if (!d) return;
     form.value = JSON.parse(JSON.stringify(d)) as LineupPreset;
+    blankPenaltyKey.value = "";
     if (!Array.isArray(form.value.avoidBossIds)) form.value.avoidBossIds = [];
     if (!Array.isArray(form.value.avoidEnemyTypes)) form.value.avoidEnemyTypes = [];
     ceilingEnvOpenIds.value = new Set();
@@ -722,12 +785,14 @@ function buildNormalizedDraft(): LineupPreset {
       .map((g) => ({
         need: Math.min(g.bondIds.length, Math.max(1, g.need)),
         bondIds: [...new Set(g.bondIds)],
+        penalty: g.penalty,
       })),
     memberGroups: raw.memberGroups
       .filter((g) => g.members.length > 0)
       .map((g) => ({
         need: Math.min(g.members.length, Math.max(1, g.need)),
         required: g.required !== false,
+        penalty: g.penalty,
         members: g.members.map((m) => (m.elite ? { charId: m.charId, elite: true } : { charId: m.charId })),
       })),
     ceilingRules: raw.ceilingRules
@@ -749,6 +814,7 @@ function buildNormalizedDraft(): LineupPreset {
           ...(enemyTypes.length ? { enemyTypes } : {}),
           match: r.match === "all" ? "all" : "any",
           drop: Math.min(4, Math.max(1, r.drop)),
+          penalty: r.penalty,
           ...(r.note?.trim() ? { note: r.note.trim() } : {}),
         };
       }),
@@ -862,35 +928,30 @@ defineExpose({ submitSave });
 
       <div v-else class="lt-list">
         <article
-          v-for="(p, idx) in lineups"
+          v-for="({ p, ev, changes }, idx) in lineupCards"
           :key="p.id"
           class="lt-card"
           :class="{
-            excluded: banReady && evalById.get(p.id)?.excluded,
-            dropped: banReady && !evalById.get(p.id)?.excluded && (evalById.get(p.id)?.totalDrop ?? 0) > 0,
+            excluded: ev?.excluded,
+            dropped: ev && !ev.excluded && (scoreMode ? ev.totalPenalty : ev.totalDrop) > 0,
           }"
         >
           <div class="lt-card-head">
+            <span v-if="scoreMode" class="lt-tier score">
+              {{ ev && !ev.excluded ? ev.effectiveScore : (p.score ?? tierScoreOf(p.tier)) }} 分
+            </span>
             <span
+              v-else
               class="lt-tier"
               :class="`is-t${Math.min(
-                banReady && !evalById.get(p.id)?.excluded
-                  ? (evalById.get(p.id)?.effectiveRank ?? 1)
-                  : LINEUP_TIERS.indexOf(p.tier),
+                ev && !ev.excluded ? ev.effectiveRank : LINEUP_TIERS.indexOf(p.tier),
                 4,
               )}`"
             >
-              {{
-                banReady && !evalById.get(p.id)?.excluded
-                  ? evalById.get(p.id)?.effectiveTier
-                  : p.tier
-              }}
+              {{ ev && !ev.excluded ? ev.effectiveTier : p.tier }}
             </span>
             <strong class="lt-card-name">{{ p.name }}</strong>
-            <span
-              v-if="banReady && evalById.get(p.id) && !evalById.get(p.id)!.excluded && evalById.get(p.id)!.totalDrop === 0"
-              class="lt-status ok"
-            >
+            <span v-if="ev && !ev.excluded && !changes.length" class="lt-status ok">
               本局可用
             </span>
 
@@ -939,19 +1000,15 @@ defineExpose({ submitSave });
           </div>
 
           <div
-            v-if="
-              banReady &&
-              evalById.get(p.id) &&
-              (evalById.get(p.id)!.excluded || evalById.get(p.id)!.totalDrop > 0)
-            "
+            v-if="ev && (ev.excluded || changes.length)"
             class="lt-status-banner"
-            :class="evalById.get(p.id)!.excluded ? 'bad' : 'warn'"
+            :class="ev.excluded ? 'bad' : 'warn'"
           >
-            <template v-if="evalById.get(p.id)!.excluded">
-              已排除 · {{ exclusionOf(evalById.get(p.id)!) }}
+            <template v-if="ev.excluded">
+              已排除 · {{ formatExclusionSummary(ev, nameLookup) }}
             </template>
             <template v-else>
-              原 {{ p.tier }} · {{ ceilingTriggerText(evalById.get(p.id)!) }}
+              原 {{ scoreMode ? `${ev.baseScore} 分` : p.tier }} · {{ changes.join(" · ") }}
             </template>
           </div>
 
@@ -1165,7 +1222,7 @@ defineExpose({ submitSave });
 
     <!-- ── 编辑态 ── -->
     <div v-else class="lt-editor">
-      <!-- 1. 名称与优先级梯度 -->
+      <!-- 1. 名称与优先级 -->
       <div class="lt-block">
         <div class="lt-form-row">
           <label class="lt-field grow">
@@ -1178,7 +1235,21 @@ defineExpose({ submitSave });
               :placeholder="autoNamePlaceholder"
             />
           </label>
-          <div class="lt-field">
+          <label v-if="scoreMode" class="lt-field">
+            <span class="lt-label">
+              基础分 <span class="lt-count">{{ form.tier }} 默认 {{ tierScoreOf(form.tier) }}</span>
+            </span>
+            <input
+              type="number"
+              min="0"
+              step="1"
+              class="lt-input lt-base-score"
+              :placeholder="String(tierScoreOf(form.tier))"
+              :value="form.score"
+              @input="form.score = scoreInput($event)"
+            />
+          </label>
+          <div v-else class="lt-field">
             <span class="lt-label">优先级梯度</span>
             <div class="lt-seg">
               <button
@@ -1194,12 +1265,58 @@ defineExpose({ submitSave });
             </div>
           </div>
         </div>
+
+        <details v-if="scoreMode && scoreLimits.length" class="lt-penalties" open>
+          <summary class="lt-label">限制条件 · {{ scoreLimits.length }} 条</summary>
+          <div class="lt-penalty-grid">
+            <div
+              v-for="item in scoreLimits"
+              :key="item.key"
+              class="lt-penalty-row"
+              :data-limit="item.key"
+            >
+              <span class="lt-limit-label" :title="item.label">{{ item.label }}</span>
+              <div class="lt-seg sm" role="group" :aria-label="item.label">
+                <button
+                  type="button"
+                  class="lt-seg-btn sm"
+                  :class="{ on: item.penalty === undefined }"
+                  :aria-pressed="item.penalty === undefined"
+                  @click="setLimitPenalty(item)"
+                >
+                  排除
+                </button>
+                <button
+                  type="button"
+                  class="lt-seg-btn sm"
+                  :class="{ on: item.penalty !== undefined }"
+                  :aria-pressed="item.penalty !== undefined"
+                  @click="setLimitPenalty(item, item.penalty ?? LINEUP_POINTS_PER_TIER)"
+                >
+                  扣分
+                </button>
+              </div>
+              <input
+                v-if="item.penalty !== undefined"
+                type="number"
+                min="0"
+                step="1"
+                class="lt-input sm lt-penalty-input"
+                :aria-label="`${item.label} 扣分`"
+                :placeholder="String(LINEUP_POINTS_PER_TIER)"
+                :value="blankPenaltyKey === item.key ? '' : item.penalty"
+                @input="setLimitPenalty(item, scoreInput($event, item.key) ?? LINEUP_POINTS_PER_TIER)"
+                @blur="blankPenaltyKey = ''"
+              />
+            </div>
+          </div>
+        </details>
       </div>
 
       <!-- 2. 盟约与必禁准入条件 -->
       <div class="lt-block">
         <div class="lt-sec-head">
-          <span class="lt-label">必需盟约（存在才可选）</span>
+          <span class="lt-label">{{ scoreMode ? "必需盟约" : "必需盟约（存在才可选）" }}</span>
           <span class="lt-count">{{ form.requiredBonds.length }} 个</span>
           <span class="grow" />
           <button type="button" class="lt-mini-btn" @click="addBondGroup">+ 盟约任选组</button>
@@ -1256,7 +1373,7 @@ defineExpose({ submitSave });
         <!-- 必禁条件（不存在才作为选项，ADR-0246 §3） -->
         <div class="lt-subcard" :class="{ active: opTarget.kind === 'requireBanned' }">
           <div class="lt-subcard-head">
-            <span class="lt-sub-title">必禁条件（不存在才可选）</span>
+            <span class="lt-sub-title">{{ scoreMode ? "必禁条件" : "必禁条件（不存在才可选）" }}</span>
             <span class="lt-count">
               {{ form.requireBannedBonds.length }} 盟约 · {{ form.requireBannedChars.length }} 干员
             </span>
@@ -1337,7 +1454,7 @@ defineExpose({ submitSave });
           class="lt-subcard"
         >
           <div class="lt-subcard-head">
-            <span class="lt-sub-title">忌遇首领 / 特训（命中即排除）</span>
+            <span class="lt-sub-title">{{ scoreMode ? "忌遇首领 / 特训" : "忌遇首领 / 特训（命中即排除）" }}</span>
             <span class="lt-count">
               {{ form.avoidBossIds.length }} 首领 · {{ form.avoidEnemyTypes.length }} 特训
             </span>
@@ -1424,7 +1541,7 @@ defineExpose({ submitSave });
       <!-- 3. 上限变化规则（降档不排除，ADR-0244 / ADR-0246） -->
       <div class="lt-block">
         <div class="lt-sec-head">
-          <span class="lt-label">上限变化（缺席降档，不排除）</span>
+          <span class="lt-label">{{ scoreMode ? "上限变化（命中扣分）" : "上限变化（缺席降档，不排除）" }}</span>
           <span class="lt-count">{{ form.ceilingRules.length }} 条</span>
           <span class="grow" />
           <div v-if="form.ceilingRules.length > 1" class="lt-seg sm">
@@ -1432,7 +1549,7 @@ defineExpose({ submitSave });
               type="button"
               class="lt-seg-btn sm"
               :class="{ on: form.ceilingCombine !== 'max' }"
-              title="多条上限规则同时触发时累加降档"
+              :title="scoreMode ? '多条上限规则同时触发时累加扣分' : '多条上限规则同时触发时累加降档'"
               @click="setCeilingCombine('sum')"
             >
               多条叠加
@@ -1441,7 +1558,7 @@ defineExpose({ submitSave });
               type="button"
               class="lt-seg-btn sm"
               :class="{ on: form.ceilingCombine === 'max' }"
-              title="多条上限规则同时触发时仅取最高单条降档"
+              :title="scoreMode ? '仅取最高单条扣分' : '多条上限规则同时触发时仅取最高单条降档'"
               @click="setCeilingCombine('max')"
             >
               多条不叠加
@@ -1463,7 +1580,7 @@ defineExpose({ submitSave });
                 type="button"
                 class="lt-seg-btn sm"
                 :class="{ on: rule.match !== 'all' }"
-                title="任一被禁即降一次（全部被禁也只降一次）"
+                :title="scoreMode ? '任一条件命中只扣一次' : '任一被禁即降一次（全部被禁也只降一次）'"
                 @click="setCeilingRuleMatch(ri, 'any')"
               >
                 任一（或）
@@ -1472,13 +1589,28 @@ defineExpose({ submitSave });
                 type="button"
                 class="lt-seg-btn sm"
                 :class="{ on: rule.match === 'all' }"
-                title="所选条件全部被禁时才降档"
+                :title="scoreMode ? '全部条件命中才扣分' : '所选条件全部被禁时才降档'"
                 @click="setCeilingRuleMatch(ri, 'all')"
               >
                 全部（且）
               </button>
             </div>
-            <span class="lt-stepper">
+            <label v-if="scoreMode" class="lt-stepper">
+              扣
+              <input
+                type="number"
+                min="0"
+                step="1"
+                class="lt-input sm lt-rule-penalty"
+                :aria-label="`上限规则 #${ri + 1} 扣分`"
+                :placeholder="String(rule.drop * LINEUP_POINTS_PER_TIER)"
+                :title="`默认 ${rule.drop * LINEUP_POINTS_PER_TIER} 分`"
+                :value="rule.penalty"
+                @input="rule.penalty = scoreInput($event)"
+              />
+              分
+            </label>
+            <span v-else class="lt-stepper">
               降
               <button type="button" :disabled="rule.drop <= 1" @click="shiftCeilingDrop(ri, -1)">−</button>
               <b>{{ rule.drop }}</b>
@@ -1703,7 +1835,7 @@ defineExpose({ submitSave });
               type="button"
               class="lt-flag"
               :class="{ on: m.required }"
-              title="必要干员（被禁时整套阵容排除）"
+              :title="scoreMode ? '必要干员' : '必要干员（被禁时整套阵容排除）'"
               @click="toggleMemberRequired(m)"
             >
               必
@@ -2032,7 +2164,8 @@ defineExpose({ submitSave });
   border-color: rgba(226, 176, 78, 0.6);
   color: #f4cc74;
 }
-.lt-tier.is-t1 {
+.lt-tier.is-t1,
+.lt-tier.score {
   background: rgba(114, 176, 229, 0.18);
   border-color: rgba(114, 176, 229, 0.52);
   color: #9dd0fa;
@@ -2325,6 +2458,38 @@ defineExpose({ submitSave });
   height: 26px;
   padding: 0 8px;
   font-size: 11.5px;
+}
+.lt-base-score {
+  width: 120px;
+}
+.lt-penalties summary {
+  cursor: pointer;
+}
+.lt-penalty-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 282px), 1fr));
+  gap: 3px 14px;
+  margin-top: 6px;
+}
+.lt-penalty-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 64px;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  border-top: 1px solid var(--ia-line-2);
+}
+.lt-limit-label {
+  color: var(--ia-text-2);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.lt-input.lt-penalty-input,
+.lt-input.lt-rule-penalty {
+  width: 64px;
+  height: 24px;
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
 }
 .lt-input:focus,
 .lt-textarea:focus {

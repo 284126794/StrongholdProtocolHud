@@ -231,6 +231,7 @@
 | [`adr/0248-lineup-transit-members.md`](./adr/0248-lineup-transit-members.md) | ADR-0248：阵容新增「道中抓卡」干员设置与商店抓取提醒 | `LineupPreset` 新增单一轻量字段 `transitMembers: LineupMember[]`（道中抓卡，不再细分前/中期）。道中抓卡**不参与最终阵容的准入排除与成型计数**，但在对局中同步接入 500 ms 场上/备战区持仓与当前备战商店流水：未禁且尚未达成目标的道中抓卡出… |
 | [`adr/0249-lineup-shop-priority-and-competition.md`](./adr/0249-lineup-shop-priority-and-competition.md) | ADR-0249：商店抓卡优先级、本局停追与同名干员竞争 | 实况窗「阵容推荐」优先突出商店里的必要干员，允许本局停追单名干员或结束道中抓卡，并按本回合布阵显示持有同名干员的队友人数。 |
 | [`adr/0250-hud-bond-member-bans.md`](./adr/0250-hud-bond-member-bans.md) | ADR-0250：实况窗点开盟约查看干员禁用情况 | 桌面实况窗「盟约」卡里的主要盟约和附加盟约都可以点开，在卡内显示该盟约本局未禁、已禁的干员和人数。禁用状态与信息窗棋子图鉴同步。 |
+| [`adr/0251-lineup-score-mode.md`](./adr/0251-lineup-score-mode.md) | ADR-0251：阵容推荐切换梯度制与分数制 | 阵容编辑和实况窗共用一个可切换、可保存的评分模式。默认沿用梯度制。分数制按本局得分从高到低推荐，同分保留预设顺序。 |
 
 
 ## guides —— 操作手册

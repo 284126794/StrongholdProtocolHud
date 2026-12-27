@@ -64,6 +64,8 @@ pub struct Config {
     // 卫戍协议 HUD · 预设阵容列表（ADR-0244）：形状由前端 `src/lineupModel.ts` 的
     // `LineupPreset[]` 拥有；写入口是补丁命令 `save_lineups`（落盘 + 广播 `lineups-updated`）。
     pub lineups: Value,
+    // 两窗共用的阵容推荐模式（ADR-0251）。默认梯度制，单独切换不改预设。
+    pub lineup_score_mode: bool,
     // 卫戍协议 HUD · 记录页「我方输出」用哪一档（ADR-0204 §17）：
     // `false`（默认）= 对领袖（上行 `341` 逐击）；`true` = 客户端统计的总输出（含小怪）。
     pub record_output_total: bool,
@@ -120,6 +122,7 @@ impl Default for Config {
             hotkeys: Value::Null,
             live_appearance: Value::Null,
             lineups: Value::Null,
+            lineup_score_mode: false,
             record_output_total: false,
             info_exit_confirm: true,
             obs_enabled: false,
@@ -179,6 +182,7 @@ mod tests {
         let c: Config =
             serde_json::from_str(r#"{"lineups":[{"id":"l1","name":"叙拉古","tier":"T0"}]}"#)
                 .unwrap();
+        assert!(!c.lineup_score_mode);
         assert_eq!(
             c.lineups
                 .as_array()
@@ -187,5 +191,8 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("叙拉古")
         );
+        let scoring: Config = serde_json::from_str(r#"{"lineupScoreMode":true}"#).unwrap();
+        assert!(scoring.lineup_score_mode);
+        assert_eq!(serde_json::to_value(scoring).unwrap()["lineupScoreMode"], true);
     }
 }

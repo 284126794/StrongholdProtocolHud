@@ -174,6 +174,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         let keep_live_appearance = cur.live_appearance.clone();
         // 预设阵容（ADR-0244）只由 save_lineups 维护
         let keep_lineups = cur.lineups.clone();
+        let keep_lineup_score_mode = cur.lineup_score_mode;
         *cur = config;
         cur.pet_pos = keep.0;
         cur.hud_pos = keep.1;
@@ -189,6 +190,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         cur.obs_port = keep_obs.1;
         cur.live_appearance = keep_live_appearance;
         cur.lineups = keep_lineups;
+        cur.lineup_score_mode = keep_lineup_score_mode;
         cur.save(&path)?;
     }
     Ok(())
@@ -309,6 +311,23 @@ fn save_lineups(
     drop(cfg);
     let _ = app.emit("lineups-updated", lineups);
     saved
+}
+
+/// 两个窗口都能切换模式，按写入顺序广播，避免旧模式晚到覆盖新选择。
+#[tauri::command]
+fn save_lineup_score_mode(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    let previous = cfg.lineup_score_mode;
+    cfg.lineup_score_mode = enabled;
+    if let Err(err) = cfg.save(&state.config_path) {
+        cfg.lineup_score_mode = previous;
+        return Err(err);
+    }
+    app.emit("lineup-score-mode", enabled).map_err(|e| e.to_string())
 }
 
 /// 全局热键（ADR-0144）：落盘 + 叫醒热键线程重新登记。
@@ -1009,6 +1028,7 @@ pub fn run() {
             save_live_layout,
             save_live_appearance,
             save_lineups,
+            save_lineup_score_mode,
             hud_set_hotkeys,
             hotkey_state,
             log_mark,

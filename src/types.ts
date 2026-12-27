@@ -75,6 +75,8 @@ export interface Config {
    * 预设阵容列表（ADR-0244）：写入口是补丁命令 `save_lineups`（落盘 + 广播 `lineups-updated`）。
    */
   lineups?: LineupPreset[] | null;
+  /** 两窗共用的阵容推荐模式，false 为梯度制，true 为分数制。 */
+  lineupScoreMode: boolean;
   /**
    * 全局热键（ADR-0144）：`toggle` = 显示 / 隐藏信息窗，`shot` = 截图。
    * 缺省 `Ctrl+Alt+H` / `Ctrl+Alt+S`；写入口是 `hud_set_hotkeys`（落盘 + 重登记 + 广播）。

@@ -291,6 +291,8 @@ export const api = {
    */
   saveLineups: (lineups: LineupPreset[]) =>
     invoke<void>("save_lineups", { lineups }),
+  saveLineupScoreMode: (enabled: boolean) =>
+    invoke<void>("save_lineup_score_mode", { enabled }),
   /** 两条热键此刻各自登记上了没有（`false` = 被别的程序占着；ADR-0144） */
   hotkeyState: () => invoke<{ toggle: boolean; shot: boolean }>("hotkey_state"),
   /** OBS 浏览器源（ADR-0226）：当前状态 / 改开关与端口（立即启停，落盘） */

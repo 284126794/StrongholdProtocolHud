@@ -177,7 +177,7 @@ import {
   buildLineupOwnedMap,
   buildLiveShopCharMap,
   createEmptyLineupPreset,
-  formatTriggeredCeiling,
+  formatLineupChanges,
   isLineupBanReady,
   mergeImportedLineups,
   normalizeLineupPresets,
@@ -1753,6 +1753,9 @@ onMounted(async () => {
     // 预设阵容（ADR-0244）：信息窗「阵容编辑」保存后广播给实况窗实时重算推荐
     await listen<LineupPreset[] | null>("lineups-updated", (e) => {
       if (IS_LIVE && !IS_OBS) config.lineups = normalizeLineupPresets(e.payload);
+    }),
+    await listen<boolean>("lineup-score-mode", (e) => {
+      if (!IS_OBS) config.lineupScoreMode = e.payload;
     }),
     // 全局热键（ADR-0144）：两条热键改完由 Rust 重登记；这里是「登记上了没有」与配置副本
     await listen<{ toggle: boolean; shot: boolean }>("hotkey-state", (e) => {
@@ -5425,6 +5428,20 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
 
 // ---- 阵容预设与按本局禁用自动推荐（ADR-0244）----
 const savedLineups = computed<LineupPreset[]>(() => normalizeLineupPresets(config.lineups));
+const lineupModes = [
+  { label: "梯度制", score: false },
+  { label: "分数制", score: true },
+];
+
+// 两窗都能切换，连续点击依次提交。两端只用保存成功后的广播更新当前档位。
+let lineupModeSaving = Promise.resolve();
+function setLineupScoreMode(enabled: boolean) {
+  lineupModeSaving = lineupModeSaving
+    .then(() => api.saveLineupScoreMode(enabled))
+    .catch((e) => {
+      void api.logMark(`[lineups] 评分模式存盘失败：${errText(e)}`);
+    });
+}
 
 /**
  * 专门用于**当前实时对局**的棋子解析器：始终取实时 `netScene.players`，
@@ -5494,6 +5511,7 @@ const liveMatchEnemyTypes = computed<string[]>(() =>
 );
 
 const lineupBanCtx = computed<LineupBanContext>(() => ({
+  scoreMode: config.lineupScoreMode,
   bannedBonds: liveBans.value,
   bannedCharIds: lineupBannedCharIds.value,
   bossId: liveMatchBossId.value,
@@ -5565,6 +5583,8 @@ const transitStopped = ref(false);
 
 function resetLiveMatchSelections() {
   bondDetailId.value = "";
+  selectedLineupId.value = "";
+  lineupMenuOpen.value = false;
   stoppedCharIds.value.clear();
   transitStopped.value = false;
 }
@@ -5664,23 +5684,21 @@ function handleRemoveLineup(id: string): void {
 }
 
 // ── 实况窗「阵容推荐」下拉与详情派生 ──
+// 空值表示自动跟随本局第一名，只有玩家手选后才固定阵容。
 const selectedLineupId = ref("");
 const lineupMenuOpen = ref(false);
 
-watch(
-  availableLineups,
-  (list) => {
-    if (!list.length) {
-      selectedLineupId.value = "";
-      lineupMenuOpen.value = false;
-      return;
-    }
-    if (!list.some((item) => item.preset.id === selectedLineupId.value)) {
-      selectedLineupId.value = list[0].preset.id;
-    }
-  },
-  { immediate: true },
-);
+watch(availableLineups, (list) => {
+  if (!list.length) lineupMenuOpen.value = false;
+  if (selectedLineupId.value && !list.some((item) => item.preset.id === selectedLineupId.value)) {
+    selectedLineupId.value = "";
+  }
+});
+
+watch(() => config.lineupScoreMode, () => {
+  selectedLineupId.value = "";
+  lineupMenuOpen.value = false;
+});
 
 watch(lineupBanReady, (ready) => {
   if (!ready) lineupMenuOpen.value = false;
@@ -5831,21 +5849,19 @@ const activeLineupRequireBannedBonds = computed(() => {
   });
 });
 
-const activeLineupCeilings = computed(() => {
+const activeLineupChanges = computed(() => {
   const cur = activeLineup.value;
-  if (!cur || !cur.triggeredCeilings.length) return [];
-  const lines = cur.triggeredCeilings.map((tc) =>
-    formatTriggeredCeiling(tc, {
+  if (!cur) return [];
+  return formatLineupChanges(
+    cur,
+    {
       bondName: lineupBondNameOf,
       charName: lineupCharNameOf,
       bossName,
       enemyTypeName: lineupEnemyTypeShortOf,
-    }),
+    },
+    config.lineupScoreMode,
   );
-  if (cur.triggeredCeilings.length > 1 && cur.preset.ceilingCombine === "max") {
-    lines.push(`不叠加 · 共 -${cur.totalDrop}档`);
-  }
-  return lines;
 });
 
 const activeLineupProgress = computed<LineupProgress | null>(() => {
@@ -6041,25 +6057,41 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         <template v-if="lineupDraft">
           <button class="ia-back" @click="cancelEditLineup">‹ 返回列表</button>
           <span class="ia-h1">{{ lineupEditingIsNew ? "新建阵容" : "编辑阵容" }}</span>
-          <span class="grow" />
-          <button class="ia-tbtn" @click="cancelEditLineup">取消</button>
-          <button class="ia-tbtn on" @click="commitToolbarLineupSave">保存</button>
         </template>
         <template v-else>
           <span class="ia-h1">{{ savedLineups.length }} 套阵容</span>
           <span v-if="lineupBanReady && savedLineups.length" class="ia-sub">
             本局可用 {{ availableLineups.length }} 套
           </span>
-          <span class="grow" />
-          <button
-            class="ia-tbtn"
-            :class="{ on: lineupTransferOpen }"
-            @click="lineupTransferOpen = !lineupTransferOpen"
-          >
-            导入 / 导出
-          </button>
-          <button class="ia-tbtn on" @click="startNewLineup">新建阵容</button>
         </template>
+        <div class="lu-actions">
+          <span class="ia-view lu-mode" role="group" aria-label="阵容评分模式">
+            <button
+              v-for="mode in lineupModes"
+              :key="mode.label"
+              type="button"
+              :class="{ on: config.lineupScoreMode === mode.score }"
+              :aria-pressed="config.lineupScoreMode === mode.score"
+              @click.stop="setLineupScoreMode(mode.score)"
+            >
+              {{ mode.label }}
+            </button>
+          </span>
+          <template v-if="lineupDraft">
+            <button class="ia-tbtn" @click="cancelEditLineup">取消</button>
+            <button class="ia-tbtn on" @click="commitToolbarLineupSave">保存</button>
+          </template>
+          <template v-else>
+            <button
+              class="ia-tbtn"
+              :class="{ on: lineupTransferOpen }"
+              @click="lineupTransferOpen = !lineupTransferOpen"
+            >
+              导入 / 导出
+            </button>
+            <button class="ia-tbtn on" @click="startNewLineup">新建阵容</button>
+          </template>
+        </div>
       </template>
 
       <template v-else>
@@ -6297,8 +6329,21 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
             @click="toggleLiveBlock('lineup')"
           >
             <b>阵容推荐</b>
+            <i>{{ lineupHeadStat }}</i>
             <span class="st-bh-end">
-              <i>{{ lineupHeadStat }}</i>
+              <span class="st-seg lu-mode" role="group" aria-label="阵容评分模式" @click.stop>
+                <button
+                  v-for="mode in lineupModes"
+                  :key="mode.label"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ on: config.lineupScoreMode === mode.score }"
+                  :aria-pressed="config.lineupScoreMode === mode.score"
+                  @click.stop="setLineupScoreMode(mode.score)"
+                >
+                  {{ mode.label }}
+                </button>
+              </span>
               <button
                 class="st-fold"
                 :title="shut('lineup') ? '展开' : '折叠'"
@@ -6325,6 +6370,14 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                 @click="lineupMenuOpen = !lineupMenuOpen"
               >
                 <span
+                  v-if="config.lineupScoreMode"
+                  class="lu-tier is-score"
+                  :class="{ dropped: activeLineup.totalPenalty > 0 }"
+                >
+                  {{ activeLineup.effectiveScore }}分
+                </span>
+                <span
+                  v-else
                   class="lu-tier"
                   :class="[
                     `is-t${Math.min(activeLineup.effectiveRank, 4)}`,
@@ -6334,7 +6387,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                   {{ activeLineup.effectiveTier }}
                 </span>
                 <b class="lu-pick-name">{{ activeLineup.preset.name }}</b>
-                <span v-if="activeLineup.totalDrop > 0" class="lu-orig">
+                <span v-if="config.lineupScoreMode" class="lu-orig">基础{{ activeLineup.baseScore }}分</span>
+                <span v-else-if="activeLineup.totalDrop > 0" class="lu-orig">
                   原{{ activeLineup.preset.tier }}
                 </span>
                 <span class="lu-pick-chev" />
@@ -6352,6 +6406,14 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                   @click="pickRecommendedLineup(item.preset.id)"
                 >
                   <span
+                    v-if="config.lineupScoreMode"
+                    class="lu-tier is-score"
+                    :class="{ dropped: item.totalPenalty > 0 }"
+                  >
+                    {{ item.effectiveScore }}分
+                  </span>
+                  <span
+                    v-else
                     class="lu-tier"
                     :class="[
                       `is-t${Math.min(item.effectiveRank, 4)}`,
@@ -6361,13 +6423,13 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                     {{ item.effectiveTier }}
                   </span>
                   <span class="lu-opt-name">{{ item.preset.name }}</span>
-                  <span v-if="item.totalDrop > 0" class="lu-orig">原{{ item.preset.tier }}</span>
+                  <span v-if="config.lineupScoreMode" class="lu-orig">基础{{ item.baseScore }}分</span>
+                  <span v-else-if="item.totalDrop > 0" class="lu-orig">原{{ item.preset.tier }}</span>
                 </button>
               </div>
 
-              <!-- 上限降档变阵状态 -->
-              <div v-if="activeLineupCeilings.length" class="lu-ceilings">
-                <p v-for="(line, ci) in activeLineupCeilings" :key="ci" class="lu-ceil-line">
+              <div v-if="activeLineupChanges.length" class="lu-ceilings">
+                <p v-for="(line, ci) in activeLineupChanges" :key="ci" class="lu-ceil-line">
                   {{ line }}
                 </p>
               </div>
@@ -6404,7 +6466,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                     v-for="b in activeLineupBonds"
                     :key="b.id"
                     class="lu-bond"
-                    :title="bondTipOf(b.id, b.name)"
+                    :class="{ banned: liveBans.includes(b.id) }"
+                    :title="bondTipOf(b.id, b.name, liveBans.includes(b.id) ? 'banned' : undefined)"
                   >
                     <HudIcon
                       v-if="hasHudIcon('bond', b.iconId)"
@@ -6424,7 +6487,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       v-for="b in activeLineupRequireBannedBonds"
                       :key="`rb-${b.id}`"
                       class="lu-bond req-ban"
-                      :title="bondTipOf(b.id, b.name, 'banned')"
+                      :class="{ unmet: !liveBans.includes(b.id) }"
+                      :title="bondTipOf(b.id, b.name, liveBans.includes(b.id) ? 'banned' : 'usable')"
                     >
                       <span>{{ b.name }}</span>
                     </span>
@@ -6432,6 +6496,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       v-for="cid in activeLineup.preset.requireBannedChars"
                       :key="`rc-${cid}`"
                       class="lu-bond req-ban"
+                      :class="{ unmet: lineupBannedCharIds && !lineupBannedCharIds.has(cid) }"
                       :title="lineupCharTipOf(cid)"
                     >
                       <span>{{ lineupCharNameOf(cid) }}</span>
@@ -8009,6 +8074,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         <LineupTab
           ref="lineupTabRef"
           :lineups="savedLineups"
+          :score-mode="config.lineupScoreMode"
           :evaluated="evaluatedLineups"
           :ban-ready="lineupBanReady"
           :banned-bonds="liveBans"
@@ -11788,6 +11854,25 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   width: 13px;
   height: 13px;
 }
+.ia-tools:has(.lu-actions) {
+  flex-wrap: wrap;
+  min-height: 48px;
+  height: auto;
+  padding-block: 6px;
+}
+.lu-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.ia-view.lu-mode button {
+  width: auto;
+  padding: 0 7px;
+  font: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
 /* 历史的两级返回键（ADR-0108 / ADR-0109）：文字按钮，与工具栏标题同一行 */
 .ia-back {
   height: 24px;
@@ -13240,6 +13325,19 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   background: rgba(124, 198, 150, 0.14);
   color: #a8e2bc;
 }
+.lu-tier.is-score {
+  border-color: rgba(27, 224, 176, 0.48);
+  color: #84fae0;
+}
+.lu-tier.is-score.dropped {
+  border-color: var(--ak-gold-dim);
+  color: var(--ak-gold);
+}
+.lu-tier.is-score,
+.lu-tier.is-score ~ .lu-orig {
+  max-width: 34%;
+  overflow-wrap: anywhere;
+}
 .lu-pick-name {
   flex: 1;
   min-width: 0;
@@ -13315,6 +13413,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 }
 .lu-ceil-line {
   margin: 0;
+  overflow-wrap: anywhere;
   font-size: 9px;
   line-height: 1.4;
   color: #ebd08f;
@@ -13360,7 +13459,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   font-size: 9px;
   color: var(--ak-text);
 }
-.lu-bond.banned {
+.lu-bond.banned,
+.lu-bond.req-ban.unmet {
   opacity: 0.45;
   text-decoration: line-through;
 }

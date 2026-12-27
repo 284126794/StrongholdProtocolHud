@@ -44,6 +44,7 @@ const DEFAULTS: Config = {
   liveAppearance: null,
   // 预设阵容（ADR-0244）：缺省 = 空列表
   lineups: null,
+  lineupScoreMode: false,
   // OBS 浏览器源（ADR-0226）：默认关闭，端口 17310
   obsEnabled: false,
   obsPort: 17310,

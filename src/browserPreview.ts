@@ -183,6 +183,7 @@ function defaultConfig(): Config {
     liveCards: null,
     liveAppearance: null,
     lineups: JSON.parse(JSON.stringify(DEMO_LINEUPS)) as LineupPreset[],
+    lineupScoreMode: false,
     hotkeys: null,
     act3StageCalibrations: null,
     chessBonus: {},
@@ -252,6 +253,7 @@ function ensureChannel(): BroadcastChannel | null {
     if (!data?.event) return;
     const cfg = loadPreviewConfig();
     if (data.event === "lineups-updated") cfg.lineups = normalizeLineupPresets(data.payload);
+    if (data.event === "lineup-score-mode") cfg.lineupScoreMode = data.payload === true;
     if (data.event === "live-appearance") cfg.liveAppearance = (data.payload as Config["liveAppearance"]) ?? null;
     if (data.event === "live-layout" && data.payload && typeof data.payload === "object") {
       const p = data.payload as { width?: number | null; cards?: Config["liveCards"] };
@@ -587,7 +589,7 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
       return JSON.parse(JSON.stringify(cfg)) as T;
     case "save_config": {
       const next = (args?.config ?? cfg) as Config;
-      savePreviewConfig({ ...cfg, ...next });
+      savePreviewConfig({ ...cfg, ...next, lineups: cfg.lineups, lineupScoreMode: cfg.lineupScoreMode });
       return undefined as T;
     }
     case "hud_run_snapshot":
@@ -604,6 +606,12 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
       cfg.lineups = lineups;
       savePreviewConfig(cfg);
       broadcast("lineups-updated", lineups);
+      return undefined as T;
+    }
+    case "save_lineup_score_mode": {
+      cfg.lineupScoreMode = args?.enabled === true;
+      savePreviewConfig(cfg);
+      broadcast("lineup-score-mode", cfg.lineupScoreMode);
       return undefined as T;
     }
     case "save_live_layout": {

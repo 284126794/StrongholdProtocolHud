@@ -6925,6 +6925,19 @@ check(
       /ADR-0244/.test(adr0244),
   );
   check(
+    "阵容评分模式（ADR-0251）独立保存、跨窗同步，整份配置写回时保留选择",
+    cfgRs.includes("lineup_score_mode: false") &&
+      libRs.includes("cur.lineup_score_mode = keep_lineup_score_mode;") &&
+      libRs.includes("save_lineup_score_mode,") &&
+      libRs.includes('app.emit("lineup-score-mode", enabled)') &&
+      apiTs.includes('invoke<void>("save_lineup_score_mode", { enabled })') &&
+      storeTs.includes("lineupScoreMode: false") &&
+      hudSrc.includes('listen<boolean>("lineup-score-mode"') &&
+      hudSrc.includes(':score-mode="config.lineupScoreMode"') &&
+      liveLineupBlock.includes("activeLineup.effectiveScore") &&
+      lineupTabTpl.includes("ev.effectiveScore"),
+  );
+  check(
     "实况窗阵容推荐卡边界（ADR-0244 §4）：仅桌面实况窗渲染（!IS_OBS）、DOM 内自绘下拉（无原生 <select>）、遵守 ADR-0063",
     /showsHere\('lineup'\) && !IS_OBS && liveCardOn\('lineup'\)/.test(hudSrc) &&
       /role="listbox"/.test(liveLineupBlock) &&
@@ -7747,6 +7760,96 @@ check(
       /追加合并/.test(lineupTabTpl) &&
       !/点一下|点击|抓包 300|ADR-0247/.test(lineupTabTpl) &&
       /ADR-0247/.test(adr0247),
+  );
+}
+
+// ── 阵容分数制（ADR-0251） ──
+{
+  const {
+    encodeLineupShareCode, evaluateLineup, exportLineupsJson, formatExclusionSummary,
+    formatLineupChanges, normalizeLineupPresets, parseLineupsImport, recommendLineups,
+  } = lineupModelKernel;
+  const ctx = {
+    scoreMode: true,
+    bannedBonds: ["kjeragShip", "ursusShip"],
+    bannedCharIds: new Set(["core", "alt"]),
+    bossId: "boss_1",
+    enemyTypes: ["FLY"],
+  };
+  const defaults = normalizeLineupPresets(["T0", "T1", "T2", "T3"].map((tier) => ({ id: tier, tier })));
+  const ranks = [
+    { ...defaults[3], score: 105 },
+    defaults[1],
+    { ...defaults[0], score: 80 },
+    { ...defaults[2], score: 0 },
+  ];
+  check(
+    "阵容评分：默认换算 100/80/60/40，手填含 0 优先，同分保序，梯度制独立",
+    recommendLineups(defaults, ctx).all.map((e) => e.baseScore).join() === "100,80,60,40" &&
+      recommendLineups(ranks, ctx).available.map((e) => e.effectiveScore).join() === "105,80,80,0" &&
+      recommendLineups(ranks, ctx).available.map((e) => e.preset.id).join() === "T3,T1,T0,T2" &&
+      recommendLineups(ranks, { ...ctx, scoreMode: false }).available.map((e) => e.preset.id).join() === "T0,T1,T2,T3",
+  );
+
+  const [preset] = normalizeLineupPresets([{
+    id: "score", name: "分数测试", tier: "T3", score: 97,
+    requiredBonds: ["kjeragShip"], requireBannedBonds: ["yanShip"], requireBannedChars: ["free"],
+    avoidBossIds: ["boss_1"], avoidEnemyTypes: ["FLY", "TIMES"],
+    members: [{ charId: "core", required: true }, { charId: "alt" }],
+    transitMembers: [{ charId: "transit" }],
+    penalties: {
+      "requiredBonds:kjeragShip": 1, "requireBannedBonds:yanShip": 2, "requireBannedChars:free": 3,
+      "avoidBossIds:boss_1": 4, "avoidEnemyTypes:FLY": 5, "members:core": 6,
+      "members:alt": 99, "members:transit": 99, "requiredBonds:removed": 99,
+    },
+    bondGroups: [{ bondIds: ["kjeragShip", "ursusShip"], need: 2, penalty: 7 }],
+    memberGroups: [{ members: [{ charId: "alt" }], need: 1, penalty: 8 }],
+    ceilingRules: [
+      { id: "or", bondIds: ["kjeragShip", "ursusShip"], match: "any", drop: 4, penalty: 7 },
+      { id: "and", bondIds: ["kjeragShip"], enemyTypes: ["FLY"], match: "all", drop: 1 },
+    ],
+  }]);
+  const sum = evaluateLineup(preset, ctx);
+  const max = evaluateLineup({ ...preset, ceilingCombine: "max" }, ctx);
+  const look = { bondName: (id) => id, charName: (id) => id, enemyTypeName: (id) => id };
+  const hard = evaluateLineup(preset, { ...ctx, enemyTypes: ["FLY", "TIMES"] });
+  check(
+    "分数制：八类限制独立扣分，任选组只扣一次，未设扣分的条件仍排除",
+    !sum.excluded && sum.baseScore === 97 && sum.totalPenalty === 36 + 7 + 20 &&
+      sum.effectiveScore === 34 && hard.excluded &&
+      formatExclusionSummary(hard, look).includes("TIMES") && !formatExclusionSummary(hard, look).includes("FLY") &&
+      evaluateLineup(preset, { ...ctx, bannedCharIds: null }).totalPenalty === sum.totalPenalty - 3 - 6 - 8 &&
+      evaluateLineup(preset, { ...ctx, scoreMode: false }).excluded &&
+      Object.keys(preset.penalties).length === 6,
+    JSON.stringify({ sum, hard }),
+  );
+  check(
+    "上限按规则扣分：任一只扣一次，全部须同时命中，不叠加取最高分值，保留其他限制扣分",
+    max.totalPenalty === 36 + 20 && max.effectiveScore === 41 &&
+      evaluateLineup(preset, { ...ctx, enemyTypes: [] }).totalPenalty === 36 - 5 + 7 &&
+      formatLineupChanges(max, look, true).join().includes("20分") &&
+      !formatLineupChanges(max, look, true).join().includes("档"),
+  );
+  const [zero, automatic] = normalizeLineupPresets([
+    { id: "zero", score: 0, requiredBonds: ["kjeragShip"], penalties: { "requiredBonds:kjeragShip": 0 },
+      ceilingRules: [{ id: "r", bondIds: ["kjeragShip"], drop: 1, penalty: 0 }] },
+    { id: "automatic", tier: "T3", ceilingRules: [{ id: "r", bondIds: ["kjeragShip"], drop: 3 }] },
+  ]);
+  const zeroEval = evaluateLineup(zero, ctx);
+  check(
+    "分数制：显式 0 分和扣 0 分不触发默认值，未填每档扣 20 分，负分按实际结果排序",
+    !zeroEval.excluded && zeroEval.baseScore === 0 && zeroEval.totalPenalty === 0 &&
+      !formatLineupChanges(zeroEval, look, true).join().includes("-0分") &&
+      recommendLineups([automatic, zero], ctx).available.map((e) => e.effectiveScore).join() === "0,-20" &&
+      evaluateLineup(automatic, { ...ctx, scoreMode: false }).effectiveTier === "T6",
+  );
+  const saved = [preset, zero, automatic];
+  check(
+    "阵容评分：分享码与 JSON 保留分数、档数、各类扣分及空值",
+    [encodeLineupShareCode(saved), exportLineupsJson(saved)].every((text) => {
+      const parsed = parseLineupsImport(text);
+      return parsed.ok && JSON.stringify(parsed.lineups) === JSON.stringify(saved);
+    }),
   );
 }
 

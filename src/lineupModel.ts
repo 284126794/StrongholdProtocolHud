@@ -4,7 +4,7 @@
  * 职责：
  *   1. 定义并归一化落盘在 `config.lineups` 中的预设阵容结构（`LineupPreset`）；
  *   2. 从网络旁路 `NetScene`（`bannedUnits` + `ChessResolver`）提取本席被禁干员集合；
- *   3. 按本局禁用盟约与个人禁用干员执行排除、上限缺失降档与优先级梯度排序。
+ *   3. 按本局限制和上限规则执行排除、降档或扣分，按所选模式排序。
  *
  * 纯内核纪律：不碰 DOM、不碰 Tauri、不读写配置，只做纯数据变换；
  * `scripts/verify_hud.mjs` 直接 import 本模块喂 fixture 验证行为。
@@ -16,12 +16,13 @@ import type { LiveStatus, NetPlayer, RecChess, Records, RecShopBuy, RecShopRefre
 /** 预设可选的基础优先级梯度（T0 最高，T3 最低；触发上限降档后实时梯度可继续下探 T4+） */
 export const LINEUP_TIERS = ["T0", "T1", "T2", "T3"] as const;
 export type LineupTier = (typeof LINEUP_TIERS)[number];
+export const LINEUP_POINTS_PER_TIER = 20;
 
 /** 单个干员需求条目 */
 export interface LineupMember {
   /** 干员 id（`char_*`） */
   charId: string;
-  /** 是否为必要干员：个人禁人表就绪且该干员被禁时，整套阵容直接排除 */
+  /** 是否为必要干员，必要干员被禁时默认排除整套阵容 */
   required?: boolean;
   /** 是否推荐凑精锐（金卡） */
   elite?: boolean;
@@ -29,6 +30,8 @@ export interface LineupMember {
 
 /** 任选干员组（如「能天使 / 空弦 / 灰喉 任选 1 名」） */
 export interface LineupMemberGroup {
+  /** 分数制下必要组不足时的扣分，未设则排除 */
+  penalty?: number;
   /** 至少需要几名未被禁（1..members.length） */
   need: number;
   /** 组内可用人数不足时是否排除整套阵容（缺省 true = 必要组） */
@@ -39,6 +42,8 @@ export interface LineupMemberGroup {
 
 /** 盟约任选条件组（如「突袭 / 灵巧 至少 1 个可用」） */
 export interface LineupBondGroup {
+  /** 分数制下组内盟约不足时的扣分，未设则排除 */
+  penalty?: number;
   /** 至少需要几个盟约未被禁（1..bondIds.length） */
   need: number;
   /** 候选盟约 id 列表（`xxxShip`） */
@@ -48,7 +53,7 @@ export interface LineupBondGroup {
 /** 单条上限降档规则内的条件匹配方式：any = 或（任一被禁即降一次），all = 且（全部被禁才降） */
 export type LineupCeilingMatch = "any" | "all";
 
-/** 多条上限规则同时触发时的降档合并方式：sum = 叠加（累加各条降档），max = 或/不叠加（仅取最高单条降档） */
+/** 多条上限规则同时触发时，sum 叠加，max 取当前模式下最高的单条降档或扣分。 */
 export type LineupCeilingCombine = "sum" | "max";
 
 /**
@@ -70,16 +75,22 @@ export interface LineupCeilingRule {
   match?: LineupCeilingMatch;
   /** 触发时下调的梯度档数（1..4，缺省 1） */
   drop: number;
+  /** 分数制下触发时的扣分，未设则按降档数换算 */
+  penalty?: number;
   /** 可选变阵提示（触发降档时展示，如「无谢拉格转纯叙拉古」） */
   note?: string;
 }
 
-/** 一套保存的预设阵容 */
+/** 一套保存的预设阵容。以下排除条件在分数制下可逐项改为扣分（ADR-0251）。 */
 export interface LineupPreset {
   id: string;
   name: string;
   /** 基础优先级梯度（缺省 T1） */
   tier: LineupTier;
+  /** 分数制的手填基础分，未设时随梯度换算 */
+  score?: number;
+  /** 分数制下单项限制改扣的分数，键为「字段名:条目 id」，未设时仍排除 */
+  penalties?: Record<string, number>;
   /** 必需可用盟约（任一被禁即排除） */
   requiredBonds: string[];
   /** 必需被禁盟约（任一未被禁即排除，如「莱塔尼亚存在且卡西米尔不存在」，ADR-0246 §3） */
@@ -110,6 +121,8 @@ export interface LineupPreset {
 
 /** 本局禁用与对局环境判定上下文 */
 export interface LineupBanContext {
+  /** 当前是否按分数推荐，默认使用梯度制 */
+  scoreMode?: boolean;
   /** 本局被禁用的盟约 id */
   bannedBonds: readonly string[];
   /**
@@ -123,7 +136,7 @@ export interface LineupBanContext {
   enemyTypes?: readonly string[];
 }
 
-/** 一条已触发的上限降档明细 */
+/** 一条已触发的上限规则明细 */
 export interface TriggeredCeiling {
   rule: LineupCeilingRule;
   missingBonds: string[];
@@ -131,15 +144,11 @@ export interface TriggeredCeiling {
   matchedBossIds: string[];
   matchedEnemyTypes: string[];
   drop: number;
+  penalty: number;
 }
 
-/** 一套预设在当前禁用上下文下的评估结果 */
-export interface EvaluatedLineup {
-  preset: LineupPreset;
-  /** 在玩家预设列表中的原始顺序（0 起，同梯度内按它保序） */
-  order: number;
-  /** 是否被本局 ban 位或首领/特训条件排除 */
-  excluded: boolean;
+/** 限制命中原因，排除和扣分共用相同的显示口径。 */
+interface LineupConflicts {
   /** 被禁用的必需盟约 id */
   blockedBonds: string[];
   /** 要求被禁但本局未被禁（仍然存在）的盟约 id */
@@ -156,6 +165,15 @@ export interface EvaluatedLineup {
   blockedRequiredChars: string[];
   /** 未达标的必要干员任选组下标 */
   blockedMemberGroups: number[];
+}
+
+/** 一套预设在当前禁用上下文下的评估结果，排除项不包含已改为扣分的限制。 */
+export interface EvaluatedLineup extends LineupConflicts {
+  preset: LineupPreset;
+  /** 在玩家预设列表中的原始顺序（同梯度、同分内按它保序） */
+  order: number;
+  /** 是否被本局 ban 位或首领/特训条件排除 */
+  excluded: boolean;
   /** 阵容固定名单中被禁用的非必要干员 charId（不排除，仅卡面标注） */
   bannedOptionalChars: string[];
   /** 基础梯度数值（T0=0 .. T3=3） */
@@ -168,6 +186,12 @@ export interface EvaluatedLineup {
   effectiveTier: string;
   /** 已触发的上限变化规则 */
   triggeredCeilings: TriggeredCeiling[];
+  /** 逐项扣分的限制，不参与上限规则的合并 */
+  triggeredPenalties: { penalty: number; cause: Partial<LineupConflicts> }[];
+  baseScore: number;
+  ceilingPenalty: number;
+  totalPenalty: number;
+  effectiveScore: number;
 }
 
 export const DEFAULT_LINEUP_TIER: LineupTier = "T1";
@@ -183,6 +207,16 @@ export function isLineupTier(v: unknown): v is LineupTier {
 export function tierRankOf(tier: LineupTier): number {
   const idx = LINEUP_TIERS.indexOf(tier);
   return idx >= 0 ? idx : 1;
+}
+
+/** 梯度换算的默认基础分，编辑预览与实况推荐共用。 */
+export function tierScoreOf(tier: LineupTier): number {
+  return 100 - tierRankOf(tier) * LINEUP_POINTS_PER_TIER;
+}
+
+/** 基础分与各项扣分均可显式填 0，未填时不生成覆盖值。 */
+function isLineupScore(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 /** 整数序 → 梯度显示文本（0 → `T0`，4 → `T4`） */
@@ -237,7 +271,9 @@ export function normalizeLineupBondGroups(raw: unknown): LineupBondGroup[] {
     const bondIds = uniqueStrings(o.bondIds);
     if (!bondIds.length) continue;
     const need = clampInt(o.need, 1, bondIds.length, 1);
-    out.push({ need, bondIds });
+    const group: LineupBondGroup = { need, bondIds };
+    if (isLineupScore(o.penalty)) group.penalty = o.penalty;
+    out.push(group);
   }
   return out;
 }
@@ -254,6 +290,7 @@ export function normalizeLineupMemberGroups(raw: unknown): LineupMemberGroup[] {
     const group: LineupMemberGroup = { need, members };
     if (o.required === false) group.required = false;
     else group.required = true;
+    if (group.required && isLineupScore(o.penalty)) group.penalty = o.penalty;
     out.push(group);
   }
   return out;
@@ -277,6 +314,7 @@ export function normalizeLineupCeilingRules(raw: unknown): LineupCeilingRule[] {
     const drop = clampInt(o.drop, 1, MAX_CEILING_DROP, 1);
     const note = typeof o.note === "string" ? o.note.trim().slice(0, 120) : "";
     const rule: LineupCeilingRule = { id, bondIds, charIds, match, drop };
+    if (isLineupScore(o.penalty)) rule.penalty = o.penalty;
     if (bossIds.length) rule.bossIds = bossIds;
     if (enemyTypes.length) rule.enemyTypes = enemyTypes;
     if (note) rule.note = note;
@@ -339,6 +377,21 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
   const avoidEnemyTypes = uniqueStrings(o.avoidEnemyTypes);
   const bondGroups = normalizeLineupBondGroups(o.bondGroups);
   const members = normalizeLineupMembers(o.members);
+  // 仅保留仍是限制项的扣分。任选组的分数跟随组对象，删组或重排不串位。
+  const penalties: Record<string, number> = {};
+  if (o.penalties && typeof o.penalties === "object") {
+    const configured = o.penalties as Record<string, unknown>;
+    const limits = {
+      requiredBonds, requireBannedBonds, requireBannedChars, avoidBossIds, avoidEnemyTypes,
+      members: members.filter((m) => m.required).map((m) => m.charId),
+    };
+    for (const [kind, ids] of Object.entries(limits)) {
+      for (const id of ids) {
+        const key = `${kind}:${id}`;
+        if (isLineupScore(configured[key])) penalties[key] = configured[key];
+      }
+    }
+  }
   const memberGroups = normalizeLineupMemberGroups(o.memberGroups);
   const transitMembers = normalizeLineupMembers(o.transitMembers, false);
   const ceilingRules = normalizeLineupCeilingRules(o.ceilingRules);
@@ -352,6 +405,8 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
     id,
     name: name || "未命名阵容",
     tier,
+    ...(isLineupScore(o.score) ? { score: o.score } : {}),
+    ...(Object.keys(penalties).length ? { penalties } : {}),
     requiredBonds,
     requireBannedBonds,
     requireBannedChars,
@@ -436,7 +491,7 @@ export function isLineupBanReady(ctx: LineupBanContext): boolean {
   return size > 0;
 }
 
-/** 评估单套预设在当前禁用与对局环境上下文下的可用性与实时梯度 */
+/** 评估单套预设在当前禁用与对局环境下的可用性、实时梯度和得分 */
 export function evaluateLineup(
   preset: LineupPreset,
   ctx: LineupBanContext,
@@ -447,23 +502,43 @@ export function evaluateLineup(
   const liveBossId = typeof ctx.bossId === "string" && ctx.bossId ? ctx.bossId : null;
   const liveEnemyTypes = new Set(ctx.enemyTypes ?? []);
 
-  const blockedBonds = preset.requiredBonds.filter((id) => bannedBonds.has(id));
+  const triggeredPenalties: EvaluatedLineup["triggeredPenalties"] = [];
+  const penalties = preset.penalties;
+  // 仅对已命中的限制判定一次，避免同一项既扣分又排除。
+  function excludes(penalty: number | undefined, cause: Partial<LineupConflicts>): boolean {
+    if (!ctx.scoreMode || penalty === undefined) return true;
+    triggeredPenalties.push({ penalty, cause });
+    return false;
+  }
+
+  const blockedBonds = preset.requiredBonds.filter(
+    (id) => bannedBonds.has(id) && excludes(penalties?.[`requiredBonds:${id}`], { blockedBonds: [id] }),
+  );
   const unbannedRequiredBanBonds = (preset.requireBannedBonds ?? []).filter(
-    (id) => !bannedBonds.has(id),
+    (id) => !bannedBonds.has(id) &&
+      excludes(penalties?.[`requireBannedBonds:${id}`], { unbannedRequiredBanBonds: [id] }),
   );
   const unbannedRequiredBanChars =
     bannedChars !== null
-      ? (preset.requireBannedChars ?? []).filter((id) => !bannedChars.has(id))
+      ? (preset.requireBannedChars ?? []).filter(
+          (id) => !bannedChars.has(id) &&
+            excludes(penalties?.[`requireBannedChars:${id}`], { unbannedRequiredBanChars: [id] }),
+        )
       : [];
   const blockedBossId =
-    liveBossId && (preset.avoidBossIds ?? []).includes(liveBossId) ? liveBossId : null;
-  const blockedEnemyTypes = (preset.avoidEnemyTypes ?? []).filter((t) => liveEnemyTypes.has(t));
+    liveBossId && (preset.avoidBossIds ?? []).includes(liveBossId) &&
+    excludes(penalties?.[`avoidBossIds:${liveBossId}`], { blockedBossId: liveBossId })
+      ? liveBossId
+      : null;
+  const blockedEnemyTypes = (preset.avoidEnemyTypes ?? []).filter(
+    (t) => liveEnemyTypes.has(t) && excludes(penalties?.[`avoidEnemyTypes:${t}`], { blockedEnemyTypes: [t] }),
+  );
   const blockedBondGroups: number[] = [];
   preset.bondGroups.forEach((g, idx) => {
     if (!g.bondIds.length) return;
     const avail = g.bondIds.filter((id) => !bannedBonds.has(id)).length;
     const need = Math.min(g.bondIds.length, Math.max(1, g.need));
-    if (avail < need) blockedBondGroups.push(idx);
+    if (avail < need && excludes(g.penalty, { blockedBondGroups: [idx] })) blockedBondGroups.push(idx);
   });
 
   const blockedRequiredChars: string[] = [];
@@ -471,8 +546,10 @@ export function evaluateLineup(
   if (bannedChars !== null) {
     for (const m of preset.members) {
       if (!bannedChars.has(m.charId)) continue;
-      if (m.required) blockedRequiredChars.push(m.charId);
-      else bannedOptionalChars.push(m.charId);
+      if (!m.required) bannedOptionalChars.push(m.charId);
+      else if (excludes(penalties?.[`members:${m.charId}`], { blockedRequiredChars: [m.charId] })) {
+        blockedRequiredChars.push(m.charId);
+      }
     }
   }
 
@@ -482,7 +559,7 @@ export function evaluateLineup(
       if (g.required === false || !g.members.length) return;
       const avail = g.members.filter((m) => !bannedChars.has(m.charId)).length;
       const need = Math.min(g.members.length, Math.max(1, g.need));
-      if (avail < need) blockedMemberGroups.push(idx);
+      if (avail < need && excludes(g.penalty, { blockedMemberGroups: [idx] })) blockedMemberGroups.push(idx);
     });
   }
 
@@ -498,7 +575,11 @@ export function evaluateLineup(
 
   const triggeredCeilings: TriggeredCeiling[] = [];
   let totalDrop = 0;
-  if (!excluded) {
+  let ceilingPenalty = 0;
+  if (excluded) {
+    // 已排除的阵容只显示排除原因，不再计分。
+    triggeredPenalties.length = 0;
+  } else {
     for (const rule of preset.ceilingRules) {
       const ruleBossIds = rule.bossIds ?? [];
       const ruleEnemyTypes = rule.enemyTypes ?? [];
@@ -526,6 +607,7 @@ export function evaluateLineup(
             matchedEnemyTypes.length > 0;
       if (triggered) {
         const drop = clampInt(rule.drop, 1, MAX_CEILING_DROP, 1);
+        const penalty = rule.penalty ?? drop * LINEUP_POINTS_PER_TIER;
         triggeredCeilings.push({
           rule,
           missingBonds,
@@ -533,21 +615,24 @@ export function evaluateLineup(
           matchedBossIds,
           matchedEnemyTypes,
           drop,
+          penalty,
         });
+        if (preset.ceilingCombine === "max") {
+          totalDrop = Math.max(totalDrop, drop);
+          ceilingPenalty = Math.max(ceilingPenalty, penalty);
+        } else {
+          totalDrop += drop;
+          ceilingPenalty += penalty;
+        }
       }
-    }
-    if (triggeredCeilings.length > 0) {
-      const combine: LineupCeilingCombine = preset.ceilingCombine === "max" ? "max" : "sum";
-      totalDrop =
-        combine === "max"
-          ? Math.max(...triggeredCeilings.map((tc) => tc.drop))
-          : triggeredCeilings.reduce((sum, tc) => sum + tc.drop, 0);
     }
   }
 
   const baseRank = tierRankOf(preset.tier);
   const effectiveRank = baseRank + totalDrop;
   const effectiveTier = tierLabelOf(effectiveRank);
+  const baseScore = preset.score ?? tierScoreOf(preset.tier);
+  const totalPenalty = triggeredPenalties.reduce((sum, t) => sum + t.penalty, ceilingPenalty);
 
   return {
     preset,
@@ -567,15 +652,18 @@ export function evaluateLineup(
     effectiveRank,
     effectiveTier,
     triggeredCeilings,
+    triggeredPenalties,
+    baseScore,
+    ceilingPenalty,
+    totalPenalty,
+    effectiveScore: baseScore - totalPenalty,
   };
 }
 
 /**
  * 评估全部预设：返回完整评估表（供编辑页展示每套状态）与筛除被 ban 后按优先级降序排列的推荐表（供实况窗下拉使用）。
  *
- * 排序规则（ADR-0244 §3.2）：
- *   1. `effectiveRank` 升序（T0 -> T1 -> T2 -> T3 -> T4…）；
- *   2. 同实时梯度内保持玩家预设的原始先后顺序 `order`。
+ * 实时梯度升序或分数降序，平手时保持玩家预设的原始顺序。
  */
 export function recommendLineups(
   presets: readonly LineupPreset[],
@@ -587,7 +675,10 @@ export function recommendLineups(
   const all = presets.map((p, idx) => evaluateLineup(p, ctx, idx));
   const available = all
     .filter((item) => !item.excluded)
-    .sort((a, b) => a.effectiveRank - b.effectiveRank || a.order - b.order);
+    .sort((a, b) =>
+      (ctx.scoreMode ? b.effectiveScore - a.effectiveScore : a.effectiveRank - b.effectiveRank) ||
+      a.order - b.order,
+    );
   return { all, available };
 }
 
@@ -606,39 +697,47 @@ export function formatExclusionSummary(
   ev: EvaluatedLineup,
   look: LineupNameLookup,
 ): string {
-  if (!ev.excluded) return "";
+  return ev.excluded ? formatConflicts(ev, ev.preset, look) : "";
+}
+
+/** 同一种命中原因可导致排除或扣分，两处使用相同的名称和任选组门槛。 */
+function formatConflicts(
+  ev: Partial<LineupConflicts>,
+  preset: LineupPreset,
+  look: LineupNameLookup,
+): string {
   const parts: string[] = [];
-  if (ev.blockedBonds.length) {
+  if (ev.blockedBonds?.length) {
     parts.push(`禁盟约 ${ev.blockedBonds.map((id) => look.bondName(id) || id).join("、")}`);
   }
-  if (ev.unbannedRequiredBanBonds.length) {
+  if (ev.unbannedRequiredBanBonds?.length) {
     parts.push(`未禁盟约 ${ev.unbannedRequiredBanBonds.map((id) => look.bondName(id) || id).join("、")}`);
   }
-  if (ev.unbannedRequiredBanChars.length) {
+  if (ev.unbannedRequiredBanChars?.length) {
     parts.push(`未禁干员 ${ev.unbannedRequiredBanChars.map((id) => look.charName(id) || id).join("、")}`);
   }
   if (ev.blockedBossId) {
     parts.push(`忌首领 ${look.bossName?.(ev.blockedBossId) || ev.blockedBossId}`);
   }
-  if (ev.blockedEnemyTypes.length) {
+  if (ev.blockedEnemyTypes?.length) {
     parts.push(
       `忌特训 ${ev.blockedEnemyTypes.map((t) => look.enemyTypeName?.(t) || t).join("、")}`,
     );
   }
-  if (ev.blockedBondGroups.length) {
+  if (ev.blockedBondGroups?.length) {
     const labels = ev.blockedBondGroups.map((idx) => {
-      const g = ev.preset.bondGroups[idx];
+      const g = preset.bondGroups[idx];
       if (!g) return "";
       return `${g.bondIds.map((id) => look.bondName(id) || id).join("/")} 不足${g.need}`;
     }).filter(Boolean);
     if (labels.length) parts.push(`盟约组 ${labels.join("；")}`);
   }
-  if (ev.blockedRequiredChars.length) {
+  if (ev.blockedRequiredChars?.length) {
     parts.push(`禁干员 ${ev.blockedRequiredChars.map((id) => look.charName(id) || id).join("、")}`);
   }
-  if (ev.blockedMemberGroups.length) {
+  if (ev.blockedMemberGroups?.length) {
     const labels = ev.blockedMemberGroups.map((idx) => {
-      const g = ev.preset.memberGroups[idx];
+      const g = preset.memberGroups[idx];
       if (!g) return "";
       return `${g.members.map((m) => look.charName(m.charId) || m.charId).join("/")} 不足${g.need}`;
     }).filter(Boolean);
@@ -653,6 +752,7 @@ export function formatExclusionSummary(
 export function formatTriggeredCeiling(
   tc: TriggeredCeiling,
   look: LineupNameLookup,
+  scoreMode = false,
 ): string {
   const missing = [
     ...tc.missingBonds.map((id) => look.bondName(id) || id),
@@ -672,8 +772,30 @@ export function formatTriggeredCeiling(
     const allMulti = isAll && encountered.length > 1;
     segs.push(`${allMulti ? "同遇" : "遇"} ${encountered.join(allMulti ? "+" : "、")}`);
   }
-  const head = segs.length ? `${segs.join(" · ")}（-${tc.drop}档）` : `-${tc.drop}档`;
+  const change = scoreMode ? `${-tc.penalty}分` : `-${tc.drop}档`;
+  const head = segs.length ? `${segs.join(" · ")}（${change}）` : change;
   return tc.rule.note ? `${head} · ${tc.rule.note}` : head;
+}
+
+/** 阵容列表和实况窗展示同一份本局降档或扣分明细。 */
+export function formatLineupChanges(
+  ev: EvaluatedLineup,
+  look: LineupNameLookup,
+  scoreMode: boolean,
+): string[] {
+  if (ev.excluded) return [];
+  const lines = ev.triggeredPenalties.map(
+    (t) => `${formatConflicts(t.cause, ev.preset, look)}（${-t.penalty}分）`,
+  );
+  for (const tc of ev.triggeredCeilings) lines.push(formatTriggeredCeiling(tc, look, scoreMode));
+  const highestOnly = ev.triggeredCeilings.length > 1 && ev.preset.ceilingCombine === "max";
+  if (highestOnly) {
+    lines.push(scoreMode ? `上限不叠加 · 计 ${-ev.ceilingPenalty}分` : `不叠加 · 共 -${ev.totalDrop}档`);
+  }
+  if (scoreMode && lines.length > 1 && (!highestOnly || ev.triggeredPenalties.length)) {
+    lines.push(`合计 ${-ev.totalPenalty}分`);
+  }
+  return lines;
 }
 
 // ── 预设导入 / 导出（JSON + 文本分享码，ADR-0247 §1） ────────────────────────
@@ -738,6 +860,8 @@ export function encodeLineupShareCode(presets: readonly LineupPreset[]): string 
 const KNOWN_PRESET_KEYS = [
   "name",
   "tier",
+  "score",
+  "penalties",
   "requiredBonds",
   "requireBannedBonds",
   "requireBannedChars",
