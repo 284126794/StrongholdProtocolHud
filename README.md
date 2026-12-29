@@ -118,11 +118,11 @@
 
 到 **[最新发布页](https://github.com/284126794/StrongholdProtocolHud/releases/latest)** 选择安装器或绿色单文件。也可以在本仓 **Actions → `release`** 的 Artifacts 中下载。两者与上游原版共享 `%APPDATA%\com.arknights.strongholdhud\` 数据目录，原有配置与对局记录会自动继承。
 
-发布标签 `v0.2.5-8` 表示基于上游 `v0.2.5` 的阵容版第 8 版。阵容版独立编号，安装器和自检显示内部版本 `0.8.0`。已安装 [v0.2.4-7](https://github.com/284126794/StrongholdProtocolHud/releases/tag/v0.2.4-7) 的玩家可先退出 HUD，再直接覆盖安装。
+发布标签 `v0.2.5-9` 表示基于上游 `v0.2.5` 的阵容版第 9 版。阵容版独立编号，安装器和自检显示内部版本 `0.9.0`。已安装 [v0.2.5-8](https://github.com/284126794/StrongholdProtocolHud/releases/tag/v0.2.5-8) 的玩家可先退出 HUD，再直接覆盖安装。
 
 | 形态 | 体积 | 说明 |
 |---|---|---|
-| `StrongholdProtocolHud_0.8.0_x64-setup.exe` | 约 62 MB | 安装到 `C:\Program Files\StrongholdProtocolHud`，带开始菜单 / 桌面快捷方式 / 卸载项，缺 WebView2 时会自动补 |
+| `StrongholdProtocolHud_0.9.0_x64-setup.exe` | 约 62 MB | 安装到 `C:\Program Files\StrongholdProtocolHud`，带开始菜单 / 桌面快捷方式 / 卸载项，缺 WebView2 时会自动补 |
 | `stronghold-hud.exe` | 约 72 MB | 绿色单文件：放哪都能双击；没有卸载项，防火墙规则要自己删 |
 
 发布页另附 `SHA256SUMS.txt`（两个发行件的 sha256）与构建来源证明。
