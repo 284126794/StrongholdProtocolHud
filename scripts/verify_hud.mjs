@@ -7419,7 +7419,7 @@ check(
     buildLineupCompetitionMap,
     buildLineupEquipmentMap,
     buildLineupOwnedMap,
-    buildLiveShopCharMap,
+    buildLiveShop,
     encodeLineupShareCode,
     evaluateLineup,
     exportLineupsJson,
@@ -7620,7 +7620,7 @@ check(
     1,
     trackResolver,
   );
-  const prepShop = buildLiveShopCharMap({
+  const { byChar: prepShop } = buildLiveShop({
     refreshes: [
       {
         round: 4,
@@ -7646,7 +7646,7 @@ check(
     owner: 1,
     resolver: trackResolver,
   });
-  const battleShop = buildLiveShopCharMap({
+  const { byChar: battleShop } = buildLiveShop({
     refreshes: [
       {
         round: 4,
@@ -7815,7 +7815,7 @@ check(
     ],
     currentRound: 4, state: 3, owner: 1, resolver: trackResolver,
   };
-  const updated = trackLineupProgress(transitPreset, { ...prep, shop: buildLiveShopCharMap(newShop) });
+  const updated = trackLineupProgress(transitPreset, { ...prep, shop: buildLiveShop(newShop).byChar });
   const offers = lineupShopTargets(transitPreset, updated, charName);
   check(
     "游戏内抓卡提醒（ADR-0254）：刷新后只显示新货，多张合并保留免费最低价，跨回合清空",
@@ -7823,8 +7823,63 @@ check(
       offers[0].kind === "transit" && offers[0].name === "备选干员" &&
       offers[0].count === 2 && offers[0].price === 0 &&
       offers[1].name === "铃兰" && offers[1].count === 1 && offers[1].price === 3 &&
-      buildLiveShopCharMap({ ...newShop, currentRound: 5 }).size === 0,
+      buildLiveShop({ ...newShop, currentRound: 5 }).byChar.size === 0,
     JSON.stringify(offers),
+  );
+
+  // 悬赏选卡预览（ADR-0260）与阵容追卡共用同一版商店，逐格保留在售货物。
+  const bountyRefresh = {
+    round: 3, seq: 5, goods: [
+      { slot: 5, chess: 999, price: 2, frozen: false },
+      { slot: 3, chess: 16, price: 5, frozen: false },
+      { slot: 1, chess: 11, price: 0, frozen: true },
+      { slot: 2, chess: 13, price: 5, frozen: false },
+      { slot: 4, chess: 21, price: 3, frozen: true },
+      { slot: 0, chess: 10, price: 6, frozen: false },
+    ],
+  };
+  const bountyShop = {
+    currentRound: 3, state: 2, owner: 2, resolver: trackResolver,
+    refreshes: [bountyRefresh, { round: 3, seq: 4, goods: [{ slot: 0, chess: 15, price: 4 }] }],
+    buys: [{ round: 3, seq: 5, slot: 2 }, { round: 3, seq: 4, slot: 0 }, { round: 2, seq: 5, slot: 1 }],
+  };
+  const { preview, byChar } = buildLiveShop(bountyShop);
+  check(
+    "悬赏商店（ADR-0260）：最高版本扣已买货位，逐格排序保留同名不同价、免费与冻结，阵容追卡仍合并",
+    preview.map((g) => g.slot).join() === "0,1,3,4,5" &&
+      preview.every((g) => g.kind === "preview" && g.count === 1) &&
+      preview[0].name === "荒芜拉普兰德" && preview[0].price === 6 && !preview[0].frozen && !preview[0].golden &&
+      preview[1].name === preview[0].name && preview[1].price === 0 && preview[1].frozen && preview[1].golden &&
+      byChar.get("char_lapp")?.count === 2 && byChar.get("char_lapp")?.minPrice === 0 &&
+      byChar.get("char_lapp")?.frozen && !byChar.has("char_lisa") && byChar.size === 3,
+    JSON.stringify(preview),
+  );
+  check(
+    "悬赏商店（ADR-0260）：自选位按本席解析，金色装备保留身份，未知货位不显示编号",
+    preview[2]?.charId === "char_judge" && preview[2].name === "斥罪" && !preview[2].equipment &&
+      buildLiveShop({ ...bountyShop, owner: 3 }).preview[2]?.name === "伺夜" &&
+      buildLiveShop({ ...bountyShop, owner: 1 }).preview[2]?.name === "未识别" &&
+      preview[3]?.equipment && preview[3].charId === "trap_blade" && preview[3].name === "炎国短刀" &&
+      preview[3].golden && preview[3].frozen && preview[4]?.charId === null && preview[4].name === "未识别",
+  );
+  check(
+    "悬赏商店（ADR-0260）：仅第 3、9 回合选卡和重开预览，普通备战、战斗、未知阶段及第 4、11 回合收起",
+    [3, 9, 4, 11].every((currentRound) => [2, 103, 3, 4, null].every((state) => {
+      const shop = buildLiveShop({
+        ...bountyShop, currentRound, state, buys: [], refreshes: [{ ...bountyRefresh, round: currentRound }],
+      });
+      const visible = [3, 9].includes(currentRound) && [2, 103].includes(state);
+      return shop.preview.length === (visible ? bountyRefresh.goods.length : 0) &&
+        (state !== 3 || shop.byChar.has("char_lapp"));
+    })),
+  );
+  check(
+    "悬赏商店（ADR-0260）：未读到、本回合缺失、已有更新回合、最新版清空或买完均不回显旧货",
+    !buildLiveShop({ ...bountyShop, refreshes: [] }).preview.length &&
+      !buildLiveShop({ ...bountyShop, currentRound: 9 }).preview.length &&
+      !buildLiveShop({ ...bountyShop, refreshes: [{ ...bountyRefresh, round: 4 }, bountyRefresh] }).preview.length &&
+      !buildLiveShop({ ...bountyShop, refreshes: [bountyRefresh, { round: 3, seq: 6, goods: [] }] }).preview.length &&
+      !buildLiveShop({ ...bountyShop, buys: bountyRefresh.goods.map(({ slot }) => ({ round: 3, seq: 5, slot })) }).preview.length,
   );
 
   // 装备（ADR-0255）：通用目标、个人配装与商店提醒共享装备身份。
@@ -7863,7 +7918,7 @@ check(
     ] }],
     buys: [{ round: 4, seq: 3, slot: 3, chess: 23, price: 4 }],
   };
-  const gearPrep = { ...prep, equipment: new Map(), shop: buildLiveShopCharMap(shopWithGear) };
+  const gearPrep = { ...prep, equipment: new Map(), shop: buildLiveShop(shopWithGear).byChar };
   const wantGear = trackLineupProgress(geared, gearPrep);
   const gearOffers = lineupShopTargets(geared, wantGear, trackResolver.charName);
   check(
@@ -7872,7 +7927,7 @@ check(
       wantGear.shopHitCount === prog.shopHitCount && gearOffers.length === 3 &&
       gearOffers.some((t) => t.equipment && t.name === "炎国短刀" && t.kind === "required" && t.count === 2 && t.price === 2) &&
       gearOffers.some((t) => t.equipment && t.name === "盟约之币" && t.price === 0) &&
-      !gearPrep.shop.has(shield.itemId) && !buildLiveShopCharMap({ ...shopWithGear, currentRound: 5 }).size &&
+      !gearPrep.shop.has(shield.itemId) && !buildLiveShop({ ...shopWithGear, currentRound: 5 }).byChar.size &&
       !trackLineupProgress(geared, { ...gearPrep, equipment: undefined }).equipment.some((e) => e.inShop),
     JSON.stringify(gearOffers),
   );
@@ -7996,7 +8051,7 @@ check(
   check(
     "导入导出 / 首领特训 / 追牌高亮接线与 ADR-0063 边界（ADR-0247）",
     /buildLineupOwnedMap/.test(hudSrc) &&
-      /buildLiveShopCharMap/.test(hudSrc) &&
+      /\bbuildLiveShop\(/.test(hudSrc) &&
       /trackLineupProgress/.test(hudSrc) &&
       /mergeImportedLineups/.test(hudSrc) &&
       /导入 \/ 导出/.test(hudSrc) &&

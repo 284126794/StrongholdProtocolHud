@@ -240,6 +240,7 @@
 | [`adr/0257-record-chess-direction.md`](./adr/0257-record-chess-direction.md) | ADR-0257：对局记录保留棋子朝向原值 | 每回合的布阵快照保留棋子朝向原值 `RecChess.direction`，没有读到时记为 `-1`。记录视图透传这一字段，界面显示保持不变。 |
 | [`adr/0258-status-candidate-cap-and-weak-rescan.md`](./adr/0258-status-candidate-cap-and-weak-rescan.md) | ADR-0258：对局状态不完整时继续读取本局信息 | 高负载时扩大对局状态的查找范围。只读到部分状态时继续补齐本局信息，让回合、出怪和输出可以恢复显示。 |
 | [`adr/0259-status-via-service-static-chain.md`](./adr/0259-status-via-service-static-chain.md) | ADR-0259：对局状态失效时优先重新读取当前状态 | 在首次获取状态、切换回合或已有状态失效时，优先尝试直接读取本局状态。无法确认数据属于当前对局时，沿用原有的查找流程。 |
+| [`adr/0260-bounty-shop-preview.md`](./adr/0260-bounty-shop-preview.md) | ADR-0260：第 3、9 回合选悬赏时预览商店 | 仅在第 3、9 回合的悬赏选择阶段，实况窗「悬赏」区显示当前商店全部可选货位。开启「游戏内抓卡提醒」时，游戏画面上方同步显示「商店预览」。进入正常备战后收起预览，恢复原来的阵容目标提醒。 |
 
 
 ## guides —— 操作手册

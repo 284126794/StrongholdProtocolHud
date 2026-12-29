@@ -100,9 +100,12 @@ const svgBox = computed(() => `0 0 ${vw.value} ${vh.value}`);
       />
     </svg>
     <div v-if="overlay.shop.length" class="shop-overlay">
-      <span v-for="item in overlay.shop" :key="item.name" class="shop-target" :class="item.kind">
+      <span v-if="overlay.shop[0].kind === 'preview'" class="shop-preview-label">商店预览</span>
+      <span v-for="item in overlay.shop" :key="item.slot ?? item.name" class="shop-target" :class="item.kind">
         <small v-if="item.equipment" class="shop-item-label">装</small>
+        <small v-if="item.golden" class="shop-golden">{{ item.equipment ? "金色" : "精锐" }}</small>
         <span>{{ item.name }}<small v-if="item.count > 1"> ×{{ item.count }}</small></span>
+        <small v-if="item.frozen" class="shop-frozen">冻</small>
         <span class="shop-price">
           {{ item.price === 0 ? (item.count > 1 ? "含免费" : "免费") : `${item.price} 金${item.count > 1 ? "起" : ""}` }}
         </span>
@@ -160,9 +163,15 @@ const svgBox = computed(() => `0 0 ${vw.value} ${vh.value}`);
   padding-left: 0.45em;
   border-left: 0.16em solid;
 }
+.shop-preview-label,
+.shop-target.preview {
+  color: #e0e7f2;
+}
+.shop-golden,
 .shop-target.required {
   color: #ffc345;
 }
+.shop-frozen,
 .shop-target.transit {
   color: #62b5ff;
 }

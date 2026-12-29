@@ -176,7 +176,7 @@ import {
   buildLineupCompetitionMap,
   buildLineupEquipmentMap,
   buildLineupOwnedMap,
-  buildLiveShopCharMap,
+  buildLiveShop,
   createEmptyLineupPreset,
   formatLineupChanges,
   isLineupBanReady,
@@ -5588,15 +5588,14 @@ const liveLineupCompetition = computed(() =>
   ),
 );
 
-const liveShopCharMap = computed(() => {
+const liveShop = computed(() => {
   const recs = live.value?.records;
-  if (!recs?.shopRefreshes?.length) return new Map();
   const state = live.value?.status?.state ?? netScene.value?.state ?? null;
   const curRound = live.value?.status?.round || run.value.round || 0;
-  const owner = liveSelfRecPlayer.value?.index || liveSelfIndex.value || recs.selfIndex || 0;
-  return buildLiveShopCharMap({
-    refreshes: recs.shopRefreshes,
-    buys: recs.shopBuys,
+  const owner = liveSelfRecPlayer.value?.index || liveSelfIndex.value || recs?.selfIndex || 0;
+  return buildLiveShop({
+    refreshes: recs?.shopRefreshes,
+    buys: recs?.shopBuys,
     currentRound: curRound,
     state,
     owner,
@@ -5604,10 +5603,14 @@ const liveShopCharMap = computed(() => {
   });
 });
 
+const bountyShop = computed(() =>
+  bountyPicking.value && liveLineupSnapshot.value ? liveShop.value.preview : [],
+);
+
 const liveLineupTrackingActive = computed(() =>
   Boolean(
     liveOwnedCharMap.value.size > 0 ||
-      liveShopCharMap.value.size > 0 ||
+      liveShop.value.byChar.size > 0 ||
       (liveSelfRecPlayer.value && (live.value?.status?.round ?? 0) > 0),
   ),
 );
@@ -5907,7 +5910,7 @@ const activeLineupProgress = computed<LineupProgress | null>(() => {
   return trackLineupProgress(cur.preset, {
     owned: liveOwnedCharMap.value,
     equipment: liveEquipmentMap.value,
-    shop: liveShopCharMap.value,
+    shop: liveShop.value.byChar,
     bannedCharIds: lineupBannedCharIds.value,
     stoppedCharIds: stoppedCharIds.value,
     transitStopped: transitStopped.value,
@@ -5922,6 +5925,8 @@ if (IS_LIVE && !IS_OBS) {
     if (!shopOverlayEnabled.value || !liveCardOn("lineup") || !liveWanted.value || !winState.value?.visible) {
       return null;
     }
+    // 选悬赏时商店被遮挡，按货位预览，不要求商店机位或已选阵容。
+    if (bountyPicking.value) return bountyShop.value;
     // 只用本局实际回合。机位未读到时沿用商店流水，明确切到手牌或其他视角就收起。
     const snapshot = liveLineupSnapshot.value;
     const status = snapshot?.status;
@@ -5930,7 +5935,7 @@ if (IS_LIVE && !IS_OBS) {
     if (
       !status || status.round <= 0 || !LINEUP_SHOP_PREP_STATES.has(status.state) ||
       !refreshes?.length || refreshes[refreshes.length - 1].round !== status.round ||
-      bountyPicking.value || (phase !== undefined && phase !== "prep_shop_open") ||
+      (phase !== undefined && phase !== "prep_shop_open") ||
       !lineupBanReady.value
     ) return [];
     const preset = activeLineup.value?.preset;
@@ -7259,7 +7264,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         v-if="
           showsHere('bounty') &&
           liveCardOn('bounty') &&
-          ((bountyStateOpen && bountyNow.length) ||
+          (bountyShop.length ||
+            (bountyStateOpen && bountyNow.length) ||
             (bountyStateOpen && !bountyOfferOpen && bountyMineShow.length) ||
             (bountyStateOpen && bountyPicks.length) ||
             (bountyOfferOpen && (bountyOffer.length || bountyOther)) ||
@@ -7280,6 +7286,31 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
           </span>
         </button>
         <div v-show="!shut('bounty')">
+        <div v-if="bountyShop.length" class="bounty-shop">
+          <p class="bounty-group">商店预览（{{ bountyShop.length }} 格）</p>
+          <div class="bounty-grid">
+            <span v-for="g in bountyShop" :key="g.slot" class="rec-shop-good bounty-shop-good" :title="g.name">
+              <HudIcon
+                v-if="g.equipment && g.charId && hasHudIcon('item', g.charId)"
+                kind="item"
+                :name="g.charId"
+                :size="16"
+              />
+              <img
+                v-else-if="!g.equipment && g.charId && !badAvatars.has(g.charId)"
+                :src="`/avatar/${g.charId}.png`"
+                class="rec-leak-face"
+                alt=""
+                @error="markAvatarMissing(g.charId)"
+              />
+              <span v-else class="rec-pick-glyph">{{ g.charId ? g.name.slice(0, 1) : "?" }}</span>
+              <span class="st-name">{{ g.name }}</span>
+              <span v-if="g.golden" class="rec-token">{{ g.equipment ? "金" : "精" }}</span>
+              <span v-if="g.frozen" class="rec-shop-tag">冻</span>
+              <b class="rec-shop-price">{{ g.price === 0 ? "免费" : `${g.price} 金` }}</b>
+            </span>
+          </div>
+        </div>
         <!-- 卡面 **就是出怪卡那张卡**（用户 2026-12-06：「悬赏卡的样式没有和敌人卡对齐」）：
              同一套 `.st-*` 结构 —— 28 头像 + 名字 + 第二行小字 + 右边 ×N，下面 2×2 四维
              （标签压暗、数值同字号同色）。`.bounty-card` 只剩外壳与三处描边变体。
@@ -9846,6 +9877,24 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   line-height: 1.3;
   color: var(--ak-dim-2);
   letter-spacing: 0.04em;
+}
+.bounty-shop {
+  margin-bottom: 5px;
+}
+.bounty-shop-good {
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.bounty-shop-good .st-name {
+  white-space: normal;
+  text-wrap: balance;
+}
+.bounty-shop-good .rec-shop-tag {
+  color: #9ccfff;
+}
+.bounty-shop-good .rec-shop-price {
+  margin-left: auto;
 }
 /* 本回合那几只：整张卡描一圈暖金 —— 「马上要打的」和「屏上可选、还没选」一眼分开 */
 .bounty-card.now {

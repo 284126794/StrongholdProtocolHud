@@ -1005,13 +1005,17 @@ export interface LineupShopOffer {
   frozen: boolean;
 }
 
-/** 游戏画面上方的一名在售目标（ADR-0254）。 */
+/** 在售阵容目标（ADR-0254）或悬赏选卡时的一个货位（ADR-0260）。 */
 export interface LineupShopTarget {
   name: string;
   price: number;
   count: number;
-  kind: "required" | "normal" | "transit";
+  kind: "required" | "normal" | "transit" | "preview";
   equipment?: boolean;
+  slot?: number;
+  charId?: string | null;
+  frozen?: boolean;
+  golden?: boolean;
 }
 
 export type LineupMemberTrackStatus = "done" | "partial" | "missing";
@@ -1187,24 +1191,28 @@ export function buildLineupCompetitionMap(
 /**
  * 从实时商店流水（`Records.shopRefreshes` / `shopBuys`）提取**当前备战商店仍在架上**的干员和装备。
  * 仅在备战阶段（`state ∈ {2, 3, 103}`）且最新快照回合与当前回合一致时有效；
- * 自动扣除同一 `(round, seq)` 已被买走的槽位，避免已买货位或上回合旧店误亮。
+ * 同一版已买的货位先扣除。追卡按身份合并，悬赏预览逐格保留（ADR-0260）。
  */
-export function buildLiveShopCharMap(input: {
+export function buildLiveShop(input: {
   refreshes?: readonly RecShopRefresh[] | null;
   buys?: readonly RecShopBuy[] | null;
   currentRound: number;
   state: number | null;
   owner: number;
   resolver: Pick<ChessResolver, "chessByIdent">;
-}): Map<string, LineupShopOffer> {
-  const out = new Map<string, LineupShopOffer>();
+}): { byChar: Map<string, LineupShopOffer>; preview: LineupShopTarget[] } {
+  const byChar = new Map<string, LineupShopOffer>();
+  const preview: (LineupShopTarget & { slot: number })[] = [];
+  const out = { byChar, preview };
   const { refreshes, buys, currentRound, state, owner, resolver } = input;
   if (!refreshes?.length || currentRound <= 0) return out;
   if (state !== null && !LINEUP_SHOP_PREP_STATES.has(state)) return out;
 
   // 找当前回合最新的一版（`shopRefreshes` 已按 `(round, seq)` 排序，仍用遍历取最大保证稳健）
   let latest: RecShopRefresh | null = null;
+  let showPreview = (currentRound === 3 || currentRound === 9) && (state === 2 || state === 103);
   for (const r of refreshes) {
+    if (r.round > currentRound) showPreview = false;
     if (r.round !== currentRound) continue;
     if (!latest || r.seq >= latest.seq) latest = r;
   }
@@ -1220,10 +1228,23 @@ export function buildLiveShopCharMap(input: {
   for (const g of latest.goods) {
     if (boughtSlots.has(g.slot)) continue;
     const entry = resolver.chessByIdent(g.chess, owner);
+    if (showPreview) {
+      preview.push({
+        kind: "preview",
+        slot: g.slot,
+        charId: entry.charId,
+        name: entry.charId && !entry.name.startsWith("chess_") ? entry.name : "未识别",
+        price: g.price,
+        count: 1,
+        equipment: entry.item,
+        frozen: g.frozen,
+        golden: entry.golden,
+      });
+    }
     if (!entry.charId) continue;
-    const prev = out.get(entry.charId);
+    const prev = byChar.get(entry.charId);
     if (!prev) {
-      out.set(entry.charId, {
+      byChar.set(entry.charId, {
         charId: entry.charId,
         count: 1,
         minPrice: g.price,
@@ -1235,6 +1256,7 @@ export function buildLiveShopCharMap(input: {
       if (g.frozen) prev.frozen = true;
     }
   }
+  preview.sort((a, b) => a.slot - b.slot);
   return out;
 }
 
