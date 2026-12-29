@@ -115,6 +115,8 @@
 
 到 **[最新发布页](https://github.com/284126794/StrongholdProtocolHud/releases/latest)** 选择安装器或绿色单文件。也可以在本仓 **Actions → `release`** 的 Artifacts 中下载。两者与上游原版共享 `%APPDATA%\com.arknights.strongholdhud\` 数据目录，原有配置与对局记录会自动继承。
 
+发布标签 `v0.2.4-6` 表示基于上游 `v0.2.4` 的阵容版第 6 版，对应已发布的 [v0.6.0](https://github.com/284126794/StrongholdProtocolHud/releases/tag/v0.6.0)。安装器和自检沿用 `0.6.0`，已安装的玩家无需重复下载。
+
 | 形态 | 体积 | 说明 |
 |---|---|---|
 | `StrongholdProtocolHud_0.6.0_x64-setup.exe` | 约 62 MB | 安装到 `C:\Program Files\StrongholdProtocolHud`，带开始菜单 / 桌面快捷方式 / 卸载项，缺 WebView2 时会自动补 |
@@ -165,8 +167,10 @@ pnpm checksums                          # 生成 SHA256SUMS.txt
 
 ## 发版
 
-发版不在本机做：[`release.yml`](.github/workflows/release.yml) 在 `v*` tag 上构建（`workflow_dispatch`
-可干跑）—— 取数据包（优先本仓 Release，未找到时回落上游公开数据包）→ 逐文件对锁 → 带数据跑全量 `verify` → `pnpm tauri build` → `pnpm checksums` →
+[`release.yml`](.github/workflows/release.yml) 只在推送与 `package.json` 中 `releaseTag` 一致的 `v上游版本-阵容版编号` 标签时正式发布。
+阵容版编号独立递增，切换上游版本时先合入对应提交。构建前会核对上游提交和安装版本，手动触发只构建。详见 [ADR-0253](docs/adr/0253-upstream-release-tags.md)。
+
+取数据包（优先本仓 Release，未找到时回落上游公开数据包）→ 逐文件对锁 → 带数据跑全量 `verify` → `pnpm tauri build` → `pnpm checksums` →
 出构建来源证明 → 把安装器 / 绿色版 / `SHA256SUMS.txt` 挂到发布页。exe 会自报构建 commit（`build.rs`
 注入，自检面板可见），所以「这个 exe 是哪次构建」不靠发布页也能核。
 

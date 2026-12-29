@@ -1,11 +1,11 @@
 name: release
 
-# 发行包**只由这里构建**（ADR-0201）：tag 上正式发版，workflow_dispatch 干跑（只构建、不建发布）。
+# 推送阵容版标签正式发版，workflow_dispatch 只构建（ADR-0201、ADR-0253）。
 # 数据包不随仓库走（ADR-0188）：它挂在同一个仓的 `data-<版本>` 发布上，这里按
 # `scripts/release-data.json` 的 tag + asset 拼 URL 下载、先比 sha256 再解包、再逐文件对锁。
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*-*"]
   workflow_dispatch: {}
 
 concurrency:
@@ -22,6 +22,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
         with:
@@ -31,17 +33,32 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      # 发布页写 0.1.0、安装器里是 0.0.9 这种事，只能在这里挡（ADR-0201 D5）
-      - name: 版本一致性（tag vs tauri.conf.json）
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
+      - name: 核对阵容版标签、安装版本和上游提交
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        shell: bash
         run: |
-          $tag = "${{ github.ref_name }}"
-          if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "tag 形状不对：$tag（要 v<major>.<minor>.<patch>）" }
-          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
-          if ($tag -ne "v$($conf.version)") {
-            throw "tag $tag 与 tauri.conf.json 的 $($conf.version) 不一致"
-          }
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]; then
+            echo "标签 $tag 应为 v上游版本-阵容版编号"
+            exit 1
+          fi
+          expected=$(node -p 'require("./package.json").releaseTag')
+          if [[ "$tag" != "$expected" ]]; then
+            echo "标签 $tag 与 package.json 的 releaseTag $expected 不一致"
+            exit 1
+          fi
+          version=$(node -p 'require("./package.json").version')
+          if [[ "$version" != "$(node -p 'require("./src-tauri/tauri.conf.json").version')" ]]; then
+            echo "package.json 与 tauri.conf.json 的安装版本不一致"
+            exit 1
+          fi
+          upstream="${tag%-*}"
+          git fetch --no-tags https://github.com/1e0nhardt/StrongholdProtocolHud.git "refs/tags/$upstream"
+          if ! git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "当前提交尚未合入上游 $upstream"
+            exit 1
+          fi
 
       # key 用锁文件哈希：内容寻址，换包必换 key（ADR-0201 §3）
       - name: 取数据包（缓存优先）
@@ -123,22 +140,14 @@ jobs:
             SHA256SUMS.txt
 
       - name: 建发布并挂资产
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "找不到安装器" }
-          # 正文优先用仓里写好的那份（.github/release-notes/<tag>.md，写给人看）；
-          # 没有就退回 GitHub 按 commit 自动生成 —— 自动那份是给作者看的，不该当默认
           $notes = ".github/release-notes/${{ github.ref_name }}.md"
-          $ghArgs = @(
-            "release", "create", "${{ github.ref_name }}",
-            "$($setup.FullName)",
-            "src-tauri/target/release/stronghold-hud.exe",
-            "SHA256SUMS.txt",
-            "--title", "${{ github.ref_name }}"
-          )
-          if (Test-Path $notes) { $ghArgs += @("--notes-file", $notes) } else { $ghArgs += "--generate-notes" }
-          gh @ghArgs
+          gh release create $env:GITHUB_REF_NAME `
+            $setup.FullName "src-tauri/target/release/stronghold-hud.exe" "SHA256SUMS.txt" `
+            --title $env:GITHUB_REF_NAME --notes-file $notes --verify-tag --latest

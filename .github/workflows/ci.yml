@@ -4,7 +4,7 @@ name: ci
 #   · 结构断言 pnpm verify / pnpm docs:check、类型 pnpm type
 #   · Rust 单测 cargo test --lib（runner 本身是管理员，清单里的 requireAdministrator 才过得去）
 # 发行包（exe + 安装器）**不在日常 CI 里**：数据包 76 MB 不入库、发布 exe 要把它内嵌进去。
-# 它由 `release.yml` 构建 —— 在 `v*` tag 上正式发版、`workflow_dispatch` 干跑，那里下载数据包、
+# 它由 `release.yml` 构建。推送 `v上游版本-阵容版编号` 标签正式发版，`workflow_dispatch` 干跑。两者都下载数据包、
 # 逐文件对锁、跑带数据的全量 verify、出构建来源证明（ADR-0201）。发行版冒烟 `pnpm smoke:release`
 # 仍留在本地发版清单：要交互式桌面与 WebView2 调试口，托管 runner 不可靠。
 on:

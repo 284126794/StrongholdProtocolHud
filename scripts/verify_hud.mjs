@@ -6651,24 +6651,51 @@ check(
   );
 }
 
-// ── 发版流水线：tag 上由 CI 构建，数据包作发布资产（ADR-0201）──
+// ── 发版流水线：tag 上由 CI 构建，数据包作发布资产（ADR-0201 / ADR-0253）──
 {
   const adr = read("docs/adr", "0201-release-pipeline.md");
   const wf = read(".github", "workflows", "release.yml");
   const ci = read(".github", "workflows", "ci.yml");
   const dataSrc = read("scripts", "release-data.json");
   const data = JSON.parse(dataSrc);
+  const { version, releaseTag } = JSON.parse(read("package.json"));
+  const validTag = /^v\d+\.\d+\.\d+-[1-9]\d*$/.test(releaseTag);
+  check("阵容版发布标签采用 v上游版本-正整数编号（ADR-0253）", validTag, releaseTag);
+  check(
+    "安装版本号在 package.json、Tauri 和 Cargo 清单及锁文件中一致",
+    /^\d+\.\d+\.\d+$/.test(version) &&
+      conf.version === version &&
+      ["Cargo.toml", "Cargo.lock"].every((file) =>
+        /^name = "stronghold-hud"\s+version = "([^"]+)"/m.exec(read("src-tauri", file))?.[1] === version,
+      ),
+  );
   check(
     "发版工作流（ADR-0201）：tag + 干跑两个入口，取包 → 逐文件校验 → tauri build → checksums → 来源证明",
-    /tags: \["v\*"\]/.test(wf) &&
-      /workflow_dispatch/.test(wf) &&
+    /push:\s+tags: \["v\*-\*"\]/.test(wf) &&
+      /^\s*workflow_dispatch:/m.test(wf) &&
       /attest-build-provenance/.test(wf) &&
       /scripts\/release-data\.json/.test(wf) &&
       /pnpm data:check/.test(wf) &&
+      /run: pnpm verify/.test(wf) &&
       /pnpm tauri build/.test(wf) &&
       /pnpm checksums/.test(wf) &&
       !/run: cargo build/.test(wf) &&
       /ADR-0201/.test(adr),
+  );
+  const tagSteps = wf.split(/^\s*- name:/m).filter((step) =>
+    step.includes("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"),
+  );
+  check(
+    "正式发布核对声明标签及上游提交，手动运行只构建（ADR-0253）",
+    wf.includes("fetch-depth: 0") &&
+      tagSteps.some((step) =>
+        step.includes('tag="$GITHUB_REF_NAME"') &&
+        step.includes('require("./package.json").releaseTag') &&
+        step.includes('"$tag" != "$expected"') &&
+        /git fetch --no-tags \S+ "refs\/tags\/\$upstream"/.test(step) &&
+        step.includes("git merge-base --is-ancestor FETCH_HEAD HEAD"),
+      ) &&
+      tagSteps.some((step) => step.includes("gh release create") && step.includes("--verify-tag")),
   );
   check(
     "数据包身份（scripts/release-data.json）：tag / asset / sha256 三样俱全，URL 由工作流拼（不写死域名）",
@@ -6681,18 +6708,18 @@ check(
     "ci.yml 说明改了：发行包改由 tag 上的 release.yml 构建，不再写「不在 CI 里」",
     /release\.yml/.test(ci) && !/不产发行包|发行包（exe \+ 安装器）与发行版冒烟\*\*不在 CI 里\*\*/.test(ci),
   );
-  // Release 正文写给人看：每个版本一份，工作流优先用它（自动生成那份是 commit 标题，玩家读不了）
-  const version = JSON.parse(read("package.json")).version;
-  const notesRel = `.github/release-notes/v${version}.md`;
-  const hasNotes = exists(".github", "release-notes", `v${version}.md`);
-  const notes = hasNotes ? read(".github", "release-notes", `v${version}.md`) : "";
+  // 正文和下载地址使用公开标签，安装器文件名使用内部版本号。
+  const notesRel = `.github/release-notes/${releaseTag}.md`;
+  const notes = validTag && exists(notesRel) ? read(notesRel) : "";
+  const setup = `${conf.productName}_${version}_x64-setup.exe`;
   check(
-    `Release 正文就绪（${notesRel}）：写了下载哪个、怎么核、风险自担，工作流优先用它`,
-    hasNotes &&
-      /--notes-file/.test(wf) &&
+    `Release 正文就绪（${notesRel}）：下载链接对应标签与安装版本，保留风险说明`,
+    /--notes-file/.test(wf) &&
       /release-notes\/\$\{\{ github\.ref_name \}\}\.md/.test(wf) &&
       /下哪个/.test(notes) &&
-      /SHA256SUMS\.txt/.test(notes) &&
+      [setup, "stronghold-hud.exe", "SHA256SUMS.txt"].every((file) =>
+        notes.includes(`/releases/download/${releaseTag}/${file}`),
+      ) &&
       /风险自担/.test(notes),
   );
 }
