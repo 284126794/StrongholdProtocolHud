@@ -3522,7 +3522,7 @@ check(
     /fn positions_of_list\(/.test(read("src-tauri", "src", "memrounds.rs")) &&
     !/\(0\.\.=200\)\.contains\(&pos\)/.test(read("src-tauri", "src", "memrounds.rs")) &&
     // 原值**读到就记**（`pos = *p` 不在自检分支里），`posKnown` 才是可信标记
-    /if let Some\(\(_, p\)\) = pos_entries\.iter\(\)\.find/.test(
+    /if let Some\(\(_, p, d\)\) = pos_entries\.iter\(\)\.find/.test(
       read("src-tauri", "src", "memrounds.rs"),
     ) &&
     /c\.pos = \*p;/.test(read("src-tauri", "src", "memrounds.rs")) &&
@@ -3555,6 +3555,18 @@ check(
     !/\.ia-lineup\.bench/.test(hudSrc) &&
     /c\.pos > 0 \? "上阵" : "备战区"/.test(hudSrc) &&
     /站位没读到/.test(hudSrc),
+);
+
+// 用户 2026-12-29：「朝向也要保留。」
+check(
+  "对局记录保留朝向原值（ADR-0257）：同一张站位表读到就记、随布阵锁定，前端视图透传",
+  /pub direction: i32,/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /direction: -1,/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /w::rd_i32\(h, p \+ 0x1C\)/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /c\.direction = \*d;/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /direction\?: number;/.test(read("src", "liveRounds.ts")) &&
+    /direction: number;/.test(recKernel) &&
+    /direction: c\.direction \?\? -1/.test(recKernel),
 );
 
 // 用户 2026-12-06：「历史记录中，玩家自带的棋子好像识别不出来？」
@@ -3884,11 +3896,12 @@ check(
           {
             round: 14,
             chess: [
-              { id: "chess_char_1_20_a", pos: 1, posKnown: true, kind: 0, inst: 11 },
+              { id: "chess_char_1_20_a", pos: 1, direction: 2, posKnown: true, kind: 0, inst: 11 },
               { id: "chess_char_5_diy2_b", pos: 1, posKnown: true, kind: 0, inst: 12 },
               {
                 id: "chess_item_3_04_e_b",
                 pos: -1,
+                direction: 3,
                 posKnown: true,
                 kind: 1,
                 inst: 13,
@@ -3956,6 +3969,13 @@ check(
       unknown1?.charId === null &&
       diy2?.name === "乙" &&
       diy2?.charId === "char_2",
+  );
+  check(
+    "记录视图：朝向原值原样透传，老存档缺这一格按 -1（ADR-0257）",
+    normal1?.direction === 2 &&
+      item1?.direction === 3 &&
+      unknown1?.direction === -1 &&
+      diy1?.direction === -1,
   );
 }
 
@@ -5583,6 +5603,40 @@ check(
         /对领袖（上行）300/.test(carry.liveOutputRows[0].tip) &&
         !carry.liveOutputRows.some((r) => r.charId === "char_c"),
     );
+
+    // 战斗结束后的备战 / 结算拍：LiveStatus 只在战斗阶段带游戏钟（其余阶段是 0），
+    // 但输出卡还留着上一场的行。分母必须沿用该回合记录里已落盘的 gameSecs，不能整个「—」。
+    {
+      const doneRec = mkRecords({
+        players: [
+          mkPlayer(1, [
+            mkRound(14, [mkChess("chess_a", { inst: 1 })], { gameSecs: 20, battleSecs: 40 }),
+          ]),
+        ],
+      });
+      const done = createOutputProjection().live({
+        status: mkStatus({
+          state: 3,
+          round: 15,
+          charOutputRound: 14,
+          gameSecs: 0,
+          battleSecs: 0,
+          charOutput: [{ charId: "char_a", damage: 1000 }],
+        }),
+        records: doneRec,
+        self: 1,
+        resolver,
+      });
+      check(
+        "输出投影·实况：战斗结束后 DPS 沿用该回合记录的游戏钟，不显示「—」（ADR-0256）",
+        done.liveBattleSecs === 20 &&
+          done.liveOutputTotalDps === 50 &&
+          done.liveOutputRows.length === 1 &&
+          done.liveOutputRows[0].secs === 20 &&
+          done.liveOutputRows[0].dps === 50 &&
+          /DPS 50（游戏时间 20秒）/.test(done.liveOutputRows[0].tip),
+      );
+    }
 
     // 结算拍：R15 的上行从本拍 status 清掉了，但 records 还留着最后一回合那份；
     // 最后一回合是首领时仍应画「对领袖」，而不是退回总表。

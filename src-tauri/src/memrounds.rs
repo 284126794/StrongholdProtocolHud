@@ -632,6 +632,11 @@ pub struct RecChess {
     /// **负数 = 整备区槽位**（-1 ~ -9），**0 = 没摆放**（游戏给的默认值，不算上阵）。
     /// 能不能拿来分排看 `pos_known`。
     pub pos: i32,
+    /// 朝向（`ChessPositionInfo.direction` 的**原值**；表里没有这一条 = -1）。
+    ///
+    /// 与 `pos` 同表同条、读到就记：不过滤、不翻译，也不由 `pos` 推（ADR-0257）。
+    /// 这份表可不可信仍看 `posKnown`；界面暂不使用这个值。
+    pub direction: i32,
     /// 这份站位**可信**吗（`true` = 可以按 `pos > 0` 分「上阵 / 备战区」，见 `read_player_battle` 的两道自检）。
     ///
     /// `false` 时界面退回老口径「干员全画在布阵」（`splitChess`）—— 读不到就说读不到，
@@ -1986,12 +1991,22 @@ fn cache_invalid(h: w::Handle, c: &mut Cache) -> Option<&'static str> {
             return Some("场景对象没了");
         }
     }
+    // 服务静态单例链（ADR-0259）：缓存里没有状态对象时先补一份（O(1) 点读）。
+    // 注意不要无条件覆盖还活着的缓存地址 —— 同一回合多份状态对象谁带盟约载荷是 ADR-0074 / ADR-0138 的选型结果。
+    if c.status_addr.is_none() {
+        if let Some((sv, cls)) = status_from_service_chain(h) {
+            c.status_addr = Some(sv);
+            c.status_class = cls;
+        }
+    }
     if let Some(mut a) = c.status_addr {
         if c.status_class == 0 || w::rd_u64(h, a) != Some(c.status_class) {
-            // 协议锚点（ADR-0152）：协议对象还在 → 直接 `[proto+off]` 换一份，不重扫。
-            let fixed = c
-                .proto_addr
-                .and_then(|p| status_from_proto(h, p, c.proto_class, c.proto_is_allstate));
+            // 状态地址失效：服务静态链优先（ADR-0259），其次协议锚点（ADR-0152，协议对象还在
+            // 就直接 `[proto+off]` 换一份）—— 都拿不到才重扫。
+            let fixed = status_from_service_chain(h).or_else(|| {
+                c.proto_addr
+                    .and_then(|p| status_from_proto(h, p, c.proto_class, c.proto_is_allstate))
+            });
             if let Some((sv, cls)) = fixed {
                 a = sv;
                 c.status_addr = Some(sv);
@@ -2009,14 +2024,25 @@ fn cache_invalid(h: w::Handle, c: &mut Cache) -> Option<&'static str> {
         // 看板冻在最后一回合（2026-11-29 那局收尾时也走了一遍这条）。
         if let Some(st) = read_status(h, a) {
             // 上一局结算留下的对象：它「不旧」，但不是这一局的（ADR-0072）
-            if status_before_match(st.state, st.force_end, now_secs(), MATCH_START_AT.load(Ordering::SeqCst)) {
-                return Some("状态对象是上一局的（阶段截止时刻早于本局开赛）");
-            }
-            if !matches!(st.state, 7 | 8 | 9)
+            let before = status_before_match(
+                st.state,
+                st.force_end,
+                now_secs(),
+                MATCH_START_AT.load(Ordering::SeqCst),
+            );
+            let stale = !matches!(st.state, 7 | 8 | 9)
                 && st.force_end > 0
-                && now_secs() - st.force_end > STATUS_STALE_SECS
-            {
-                return Some("状态对象是旧的（阶段截止时刻停在 5 分钟以前）");
+                && now_secs() - st.force_end > STATUS_STALE_SECS;
+            if before || stale {
+                // 先试服务静态链（ADR-0259）：链自带新鲜度闸门，换到当前那一份就不算失效。
+                if let Some((sv, cls)) = status_from_service_chain(h) {
+                    c.status_addr = Some(sv);
+                    c.status_class = cls;
+                } else if before {
+                    return Some("状态对象是上一局的（阶段截止时刻早于本局开赛）");
+                } else {
+                    return Some("状态对象是旧的（阶段截止时刻停在 5 分钟以前）");
+                }
             }
         }
     }
@@ -2238,18 +2264,19 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<WorkerEnd, String> {
             cache_put(None); // 游戏重启过：类指针全变了
             reuse_proto = None;
         }
-        // 类指针跨 HUD 重启缓存（ADR-0152）：每个游戏进程只读一次 `classes.txt`。
-        // 换进程先把三个原子清零（旧指针一定无效），再按文件里验得过的恢复。
+        // 类指针跨 HUD 重启缓存（ADR-0152；ADR-0259 加了服务类）：每个游戏进程只读一次 `classes.txt`。
+        // 换进程先把四个原子清零（旧指针一定无效），再按文件里验得过的恢复。
         if CLASS_CACHE_PID.load(Ordering::SeqCst) != pid {
             CLASS_CACHE_PID.store(pid, Ordering::SeqCst);
             STATUS_CLASS.store(0, Ordering::SeqCst);
             PROTO_CLASS.store(0, Ordering::SeqCst);
             ALLSTATE_CLASS.store(0, Ordering::SeqCst);
+            SERVICE_CLASS.store(0, Ordering::SeqCst);
             *CLASS_CACHE_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let n = load_classes(proc.handle);
             crate::log_line(
                 app,
-                &format!("[proto] 类指针从缓存读回（{n}/3 个通过类名校验）"),
+                &format!("[proto] 类指针从缓存读回（{n}/4 个通过类名校验）"),
             );
         }
         // 相机探针已经不再依赖这里（ADR-0082：`spawn_camera_probe` 是独立线程），
@@ -2264,6 +2291,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<WorkerEnd, String> {
 
         // ---- 快路：缓存还活着就直接点读，**不扫堆** ----
         if let Some(mut c) = cached.clone() {
+            let status_before = (c.status_addr, c.status_class);
             if let Some(reason) = cache_invalid(proc.handle, &mut c) {
                 reuse_hint = c.hint.clone();
                 reuse_strings = Some(c.strings.clone());
@@ -2330,6 +2358,23 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<WorkerEnd, String> {
                     return Ok(WorkerEnd::Stopped);
                 }
             } else {
+                // 诊断（ADR-0259）：这一轮缓存里的状态地址是不是被静态链换了一份（对象重建 / 换回合）。
+                if (c.status_addr, c.status_class) != status_before {
+                    if let Some((sv, cls)) = status_from_service_chain(proc.handle) {
+                        if c.status_addr == Some(sv) && c.status_class == cls {
+                            crate::log_line(
+                                &app,
+                                &format!(
+                                    "[status] 静态链换到 0x{sv:X}（旧 {}）",
+                                    status_before
+                                        .0
+                                        .map(|v| format!("0x{v:X}"))
+                                        .unwrap_or_else(|| "-".to_string())
+                                ),
+                            );
+                        }
+                    }
+                }
                 invalid_streak = 0;
                 with_state(|s| {
                     s.pid = Some(pid);
@@ -2840,7 +2885,32 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<WorkerEnd, String> {
             continue;
         }
 
-        let (found, hint, strings, _stat) = found.unwrap();
+        let (mut found, hint, strings, _stat) = found.unwrap();
+        // 扫描没把状态对象选出来（候选被截 / 类名没对上）时，用服务静态链补一份（ADR-0259）。
+        // 这条链已经过同一套采用闸门；拿不到就对后续逻辑零影响。
+        if found.status_addr.is_none() {
+            if let Some((va, cls)) = status_from_service_chain(proc.handle) {
+                found.status_addr = Some(va);
+                found.status_class = cls;
+                crate::log_line(&app, &format!("[status] 扫描未选中，静态链补到 0x{va:X}"));
+            }
+        }
+        // 诊断（ADR-0259）：扫描采用后看一眼服务静态链能不能用、与扫描选中的是否同一份。
+        // 每趟采用写一行（一局十来行），用来确认静态链在真实进程里一直可用。
+        match status_from_service_chain(proc.handle) {
+            Some((va, cls)) => crate::log_line(
+                &app,
+                &format!(
+                    "[status] 静态链可用 0x{va:X}（扫描{}）",
+                    if found.status_addr == Some(va) && found.status_class == cls {
+                        "一致"
+                    } else {
+                        "不一致"
+                    }
+                ),
+            ),
+            None => crate::log_line(&app, "[status] 静态链当前不可用"),
+        }
         // **只扫到状态对象**（场景 / 根对象都不在）：提示区段多半已经过期 —— 新对象在别的区段，
         // 而那个「还活着的旧状态」会让 `identity_misses` 永远归零、`allow_full` 永远为假，
         // 于是 HUD 冻在某一回合直到这一局结束（2026-11-28 21:29 实机：R10 冻了 29 分钟）。
@@ -2848,7 +2918,13 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<WorkerEnd, String> {
         // 处置：清掉提示，**立刻全量再扫一遍**（几秒）。连试 3 次仍只有状态对象就认了
         // （R15 首领战那种场景对象本来就会消失，不能一直全量扫）。
         let strong = found.scene_addr.is_some() || found.battle_scene.is_some();
-        if had_strong && !strong && weak_scans < 3 {
+        if should_retry_weak_scan(
+            had_strong,
+            strong,
+            found.status_addr.is_some(),
+            found.center.is_some(),
+            weak_scans,
+        ) {
             weak_scans = weak_scans.saturating_add(1);
             reuse_hint.clear();
             reuse_strings = None;
@@ -2972,7 +3048,7 @@ fn status_rejected(va: usize, round: i32) -> bool {
 /// 本进程里 `AutoChessBattleSceneStatus` 的 `Il2CppClass*`（0 = 还不知道）。
 ///
 /// 为什么需要它（ADR-0149）：2026-12-10 03:0x 那局，状态对象就在堆里、形状全过，但
-/// 普通候选按「形状」收满 20,000/线程之后真身被截掉；链上那批又因为客户端状态**滞后一拍**
+/// 普通候选按「形状」收满上限（现为 100,000/线程，ADR-0258）之后真身会被截掉；链上那批又因为客户端状态**滞后一拍**
 /// （对象 `state=2`、链上 `state=3`）匹配不上 —— 整局 `状态名=0 链=0 状态选=-`。
 /// 类指针在一个进程里是稳定的（01:59 与 03:00 两局都是 `0x3185800D0`），所以记住它，
 /// 让「首字 == 它」的对象单独收、不设上限，真身就再也不会被截掉。
@@ -2988,6 +3064,13 @@ static STATUS_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static PROTO_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ALLSTATE_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `AutoChessService`（`Torappu.UI.AutoChess.Server`）的 `Il2CppClass*`（0 = 还不知道；ADR-0259）。
+///
+/// 服务静态单例链的入口：类 → 父类 → 父类（服务核心基类）的 `static_fields` 第 0 格就是
+/// 活着的服务实例；从它沿 服务 → 模式 → 战斗服务 → 消息处理器 → 协议套件 → 协议列表
+/// 可以点读到当前那份 `AutoChessBattleSceneStatus`，不扫堆。
+static SERVICE_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `ChangeStatusDn` 上的 `sceneStatus` 槽。
 const PROTO_STATUS_OFF: usize = 0x18;
 /// `AllStateSyncDn.allStateSyncData`（结构体，内联）上的 `sceneDetail` 槽。
@@ -2995,12 +3078,12 @@ const ALLSTATE_DATA_OFF: usize = 0x18;
 const ALLSTATE_SCENE_DETAIL_OFF: usize = 0x48;
 const ALLSTATE_STATUS_OFF: usize = ALLSTATE_DATA_OFF + ALLSTATE_SCENE_DETAIL_OFF;
 
-/// 类指针的跨 HUD 重启缓存（ADR-0152）：写 `%APPDATA%/<id>/classes.txt`。
+/// 类指针的跨 HUD 重启缓存（ADR-0152；ADR-0259 加了服务类）：写 `%APPDATA%/<id>/classes.txt`。
 ///
-/// 为什么可以持久化：类指针只在**游戏进程重启**后才变；HUD 重启不换游戏，缓存里那三个
+/// 为什么可以持久化：类指针只在**游戏进程重启**后才变；HUD 重启不换游戏，缓存里那四个
 /// 地址仍然有效。读回来先按类名逐个验，验不过就当没读到（退回按名字认，约 5 s）。
 const CLASS_CACHE_FILE: &str = "classes.txt";
-static CLASS_CACHE_SAVED: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+static CLASS_CACHE_SAVED: Mutex<Option<(u64, u64, u64, u64)>> = Mutex::new(None);
 /// 已经为哪个游戏 pid 读过 `classes.txt`（每个进程只读一次；换进程 = 游戏重启 = 重读+重认）
 static CLASS_CACHE_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -3019,14 +3102,26 @@ fn is_allstate_class(h: w::Handle, cls: u64) -> bool {
     w::class_name(h, cls).as_deref() == Some("AutoChessBattleSceneAllStateSyncDn")
 }
 
-fn render_classes(status: u64, proto: u64, allstate: u64) -> String {
+#[cfg(target_os = "windows")]
+fn is_service_class(h: w::Handle, cls: u64) -> bool {
+    if w::class_name(h, cls).as_deref() != Some("AutoChessService") {
+        return false;
+    }
+    // 同名候选不止一个：真正的服务类命名空间是 `Torappu.UI.AutoChess.Server`
+    w::rd_u64(h, cls as usize + 0x18)
+        .and_then(|p| read_cstr(h, p, 96))
+        .map(|ns| ns.contains("AutoChess.Server"))
+        .unwrap_or(false)
+}
+
+fn render_classes(status: u64, proto: u64, allstate: u64, service: u64) -> String {
     format!(
-        "status=0x{status:X}\nproto=0x{proto:X}\nallstate=0x{allstate:X}\n"
+        "status=0x{status:X}\nproto=0x{proto:X}\nallstate=0x{allstate:X}\nservice=0x{service:X}\n"
     )
 }
 
-fn parse_classes(s: &str) -> (u64, u64, u64) {
-    let mut out = (0u64, 0u64, 0u64);
+fn parse_classes(s: &str) -> (u64, u64, u64, u64) {
+    let mut out = (0u64, 0u64, 0u64, 0u64);
     for line in s.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
@@ -3035,6 +3130,7 @@ fn parse_classes(s: &str) -> (u64, u64, u64) {
             "status" => out.0 = x,
             "proto" => out.1 = x,
             "allstate" => out.2 = x,
+            "service" => out.3 = x,
             _ => {}
         }
     }
@@ -3048,14 +3144,14 @@ fn classes_path() -> Option<std::path::PathBuf> {
 
 /// 读回上次缓存的类指针；逐个用类名验，验不过就当没读到（游戏重启过）。
 ///
-/// 返回通过校验的个数（0~3）。调用方写一行 `[proto]` 进 `app.log` —— 以前这里是
+/// 返回通过校验的个数（0~4）。调用方写一行 `[proto]` 进 `app.log` —— 以前这里是
 /// `eprintln!`，GUI 下 stderr 没人接，等于没有证据（2026-12-10 用户问「读回生效了吗」时
 /// 只能靠 classes.txt 的 mtime 和首扫耗时反推）。
 #[cfg(target_os = "windows")]
 fn load_classes(h: w::Handle) -> usize {
     let Some(path) = classes_path() else { return 0 };
     let Ok(s) = std::fs::read_to_string(&path) else { return 0 };
-    let (st, pr, al) = parse_classes(&s);
+    let (st, pr, al, sv) = parse_classes(&s);
     let mut n = 0;
     if st != 0 && is_status_class(h, st) {
         STATUS_CLASS.store(st, Ordering::SeqCst);
@@ -3069,28 +3165,34 @@ fn load_classes(h: w::Handle) -> usize {
         ALLSTATE_CLASS.store(al, Ordering::SeqCst);
         n += 1;
     }
+    if sv != 0 && is_service_class(h, sv) {
+        SERVICE_CLASS.store(sv, Ordering::SeqCst);
+        n += 1;
+    }
     if n > 0 {
-        *CLASS_CACHE_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((st, pr, al));
+        *CLASS_CACHE_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((st, pr, al, sv));
     }
     n
 }
 
-/// 把当前三个类指针写回缓存；只在值变化且都能验过类名时写。
+/// 把当前四个类指针写回缓存；只在值变化且都能验过类名时写。
 #[cfg(target_os = "windows")]
 fn save_classes(h: w::Handle) {
     let st = STATUS_CLASS.load(Ordering::SeqCst);
     let pr = PROTO_CLASS.load(Ordering::SeqCst);
     let al = ALLSTATE_CLASS.load(Ordering::SeqCst);
-    if st == 0 && pr == 0 && al == 0 {
+    let sv = SERVICE_CLASS.load(Ordering::SeqCst);
+    if st == 0 && pr == 0 && al == 0 && sv == 0 {
         return;
     }
     if (st != 0 && !is_status_class(h, st))
         || (pr != 0 && !is_proto_class(h, pr))
         || (al != 0 && !is_allstate_class(h, al))
+        || (sv != 0 && !is_service_class(h, sv))
     {
         return;
     }
-    let cur = (st, pr, al);
+    let cur = (st, pr, al, sv);
     {
         let g = CLASS_CACHE_SAVED.lock().unwrap_or_else(|e| e.into_inner());
         if *g == Some(cur) {
@@ -3099,7 +3201,7 @@ fn save_classes(h: w::Handle) {
     }
     let Some(path) = classes_path() else { return };
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, render_classes(st, pr, al)).is_err() {
+    if std::fs::write(&tmp, render_classes(st, pr, al, sv)).is_err() {
         return;
     }
     if std::fs::rename(&tmp, &path).is_err() {
@@ -11433,6 +11535,7 @@ fn read_player_battle(h: w::Handle, pbd: usize) -> (Vec<RecChess>, Vec<RecBond>)
                 id,
                 // 站位等这一排棋子全读出来再判（要先知道这位玩家有哪些实例，见下面的自检）
                 pos: -1,
+                direction: -1,
                 pos_known: false,
                 kind,
                 inst,
@@ -11441,12 +11544,14 @@ fn read_player_battle(h: w::Handle, pbd: usize) -> (Vec<RecChess>, Vec<RecBond>)
             });
         }
     }
-    // 站位**原值先无条件记进记录**（用户 2026-12-06：「position 的值记录下来，但 UI 上暂时不用体现」）：
-    // 表里有这条就把 `position` 原样写上，不过滤、不校验 —— 存档里能查到游戏给的原始数字，
-    // 以后要解网格坐标、要按别的口径分排，都不必再打一局。
+    // 站位**原值先无条件记进记录**（用户 2026-12-06：「position 的值记录下来，但 UI 上暂时不用体现」；
+    // 2026-12-29：「朝向也要保留」）：表里有这条就把 `position` / `direction` 原样写上，
+    // 不过滤、不校验 —— 存档里能查到游戏给的原始数字，以后要解网格坐标、要按朝向画，
+    // 都不必再打一局。
     for c in chess.iter_mut() {
-        if let Some((_, p)) = pos_entries.iter().find(|(i, _)| *i == c.inst) {
+        if let Some((_, p, d)) = pos_entries.iter().find(|(i, _, _)| *i == c.inst) {
             c.pos = *p;
+            c.direction = *d;
         }
     }
     // `pos_known` = 这份站位**可信**（能拿来分「上阵 / 备战区」）：
@@ -11458,10 +11563,10 @@ fn read_player_battle(h: w::Handle, pbd: usize) -> (Vec<RecChess>, Vec<RecBond>)
     // 两条都过才置 `pos_known`；否则它是 false，界面退回老口径「干员全画在布阵」（`splitChess`）——
     // 读不到就说读不到，不拿猜测冒充上阵。
     {
-        let entry_of: HashMap<i32, i32> = pos_entries.iter().copied().collect();
+        let entry_of: HashMap<i32, i32> = pos_entries.iter().map(|(i, p, _)| (*i, *p)).collect();
         let insts: std::collections::HashSet<i32> =
             chess.iter().filter(|c| c.inst > 0).map(|c| c.inst).collect();
-        let foreign = pos_entries.iter().filter(|(i, _)| !insts.contains(i)).count();
+        let foreign = pos_entries.iter().filter(|(i, _, _)| !insts.contains(i)).count();
         let on_field = chess
             .iter()
             .filter(|c| c.kind == 0 && entry_of.get(&c.inst).map(|p| *p > 0).unwrap_or(false))
@@ -12154,6 +12259,152 @@ fn status_from_proto(h: w::Handle, proto: usize, proto_cls: u64, is_allstate: bo
     }
 }
 
+/// 元数据里的 C 字符串（类名 / 命名空间）：`Il2CppClass+0x10` 指向它。
+///
+/// ⚠️ 不能用 `MemSource::string` —— 那个读的是 il2cpp `String` 对象（头像的昵称那类），
+/// 类名指针是裸 `const char*`，按字符串对象解会永远解不出来。
+#[cfg(any(target_os = "windows", test))]
+fn cstr_in<S: crate::memread::MemSource + ?Sized>(src: &S, va: u64, max: usize) -> Option<String> {
+    if va == 0 || !(0x1_0000..0x8000_0000_0000).contains(&va) {
+        return None;
+    }
+    let mut buf = vec![0u8; max];
+    let got = src.read(va as usize, &mut buf)?;
+    let end = buf[..got].iter().position(|&c| c == 0)?;
+    if end == 0 || !buf[..end].iter().all(|&c| (0x20..0x7f).contains(&c)) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..end]).to_string())
+}
+
+/// 由**服务静态单例链**取当前 `AutoChessBattleSceneStatus`（ADR-0259）。
+///
+/// 全程 O(1) 字段读，只有最后在协议列表里按类名找 `ChangeStatusDn` 要遍历几十项。
+/// `ServiceCoreBase<T>` 的 `<s_instance>` 静态字段是服务入口，沿
+/// 服务 → 模式 → 战斗服务 → 消息处理器 → 协议套件 → 协议列表 → `ChangeStatusDn.sceneStatus`
+/// 直接点读到当前状态对象；客户端每回合重建状态对象，所以链取到的总是最新那份。
+///
+/// 返回值已经过采用闸门（状态类名、两个 List 都在、未过期、不是上一局）；
+/// 任一环读不出 / 对不上就 `None`，调用方回退到协议锚点 / 提示扫描 / 全量扫描。
+#[cfg(any(target_os = "windows", test))]
+fn status_from_service_chain_in<S: crate::memread::MemSource + ?Sized>(
+    src: &S,
+    service_class: u64,
+    proto_class: u64,
+    allstate_class: u64,
+    now: i64,
+    match_start: i64,
+) -> Option<(usize, u64)> {
+    use crate::memread::{list_items, list_size, rd_i32, rd_u64};
+    if service_class == 0 {
+        return None;
+    }
+    let rd = |va: usize| rd_u64(src, va).unwrap_or(0);
+    // AutoChessService 类 → ServiceBase → ServiceCoreBase（带 <s_instance> 的静态字段）
+    let svc_cls = service_class as usize;
+    let service_base = rd(svc_cls + 0x58) as usize;
+    let core_base = rd(service_base + 0x58) as usize;
+    let static_fields = rd(core_base + 0xB8) as usize;
+    if static_fields == 0 {
+        return None;
+    }
+    let svc = rd(static_fields) as usize;
+    if svc == 0 || rd(svc) != service_class {
+        return None;
+    }
+    let mode = rd(svc + 0x28) as usize;
+    let battle_svr = rd(mode + 0x28) as usize;
+    let processor = rd(battle_svr + 0x38) as usize;
+    let protocol_suit = rd(processor + 0x18) as usize;
+    let list = rd(protocol_suit + 0x18) as usize;
+    if list == 0 {
+        return None;
+    }
+
+    let class_name = |cls: u64| -> String {
+        if cls == 0 {
+            return String::new();
+        }
+        rd_u64(src, cls as usize + 0x10)
+            .and_then(|p| cstr_in(src, p, 96))
+            .unwrap_or_default()
+    };
+
+    let mut current = None;
+    let mut initial = None;
+    for item in list_items(src, list as u64, 512) {
+        let item = item as usize;
+        let cls = rd(item);
+        if cls == 0 {
+            continue;
+        }
+        // 类指针已知时直接比较；还不知道（旧缓存 / 首次）时退一步按类名认。
+        let is_current = if proto_class != 0 {
+            cls == proto_class
+        } else {
+            class_name(cls) == "AutoChessBattleSceneChangeStatusDn"
+        };
+        let is_initial = if allstate_class != 0 {
+            cls == allstate_class
+        } else {
+            class_name(cls) == "AutoChessBattleSceneAllStateSyncDn"
+        };
+        if is_current {
+            let sv = rd(item + PROTO_STATUS_OFF) as usize;
+            if sv != 0 {
+                current = Some(sv);
+            }
+        } else if is_initial {
+            let sv = rd(item + ALLSTATE_STATUS_OFF) as usize;
+            if sv != 0 {
+                initial = Some(sv);
+            }
+        }
+    }
+    let mut cands: Vec<usize> = Vec::new();
+    if let Some(va) = current {
+        cands.push(va);
+    }
+    if let Some(va) = initial {
+        if !cands.contains(&va) {
+            cands.push(va);
+        }
+    }
+    for va in cands {
+        let cls = rd(va);
+        if class_name(cls) != "AutoChessBattleSceneStatus" {
+            continue;
+        }
+        let Some(state) = rd_i32(src, va + 0x14) else { continue };
+        let Some(_round) = rd_i32(src, va + 0x18) else { continue };
+        let Some(force_end) = rd_u64(src, va + 0x20).map(|v| v as i64) else { continue };
+        let players_lp = rd(va + 0x28) as u64;
+        let enemies_lp = rd(va + 0x30) as u64;
+        if list_size(src, players_lp).is_none() || list_size(src, enemies_lp).is_none() {
+            continue;
+        }
+        if stale_status_at(state, force_end, now)
+            || status_before_match(state, force_end, now, match_start)
+        {
+            continue;
+        }
+        return Some((va, cls));
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn status_from_service_chain(h: w::Handle) -> Option<(usize, u64)> {
+    status_from_service_chain_in(
+        &LiveMem(h),
+        SERVICE_CLASS.load(Ordering::SeqCst),
+        PROTO_CLASS.load(Ordering::SeqCst),
+        ALLSTATE_CLASS.load(Ordering::SeqCst),
+        now_secs(),
+        MATCH_START_AT.load(Ordering::SeqCst),
+    )
+}
+
 /// 同 `class_from_name`，但找到名字串之后**只扫「串地址 ±64 MB」的区段**去找指向它的槽。
 ///
 /// 为什么要另写一个：镜像 / 映射区段可能有 GB 级，`class_from_name` 每命中一个名字串就把
@@ -12618,6 +12869,23 @@ struct CoinGainProbe {
 /// 等多少拍（约 0.5 s/拍 → 10 s）还没有客户端金币变化就放弃确认。
 const COIN_GAIN_TIMEOUT_TICKS: u32 = 20;
 
+/// 当前这一段还没封口的战斗时钟（ADR-0256）。
+///
+/// 整局是同一个 `BattleController`，所以用「钟回落」而不是地址切段；`provisional`
+/// = 这段是在刚进入战斗阶段时读到的、还没被一次回落证实 —— 第一次回落时丢掉。
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug)]
+struct BattleClockSeg {
+    bc: usize,
+    round: i32,
+    /// `m_realPlayTime`：真实秒（诊断用）
+    real: f32,
+    /// `s_fixedPlayTime`：游戏内秒（DPS 分母）；这一拍没读到就是 `None`
+    game: Option<f32>,
+    /// 入场待定段：第一次钟回落之前不往回合总时长里加
+    provisional: bool,
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct RecBook {
@@ -12780,20 +13048,22 @@ struct RecBook {
     ///
     /// `None` = 没人在写；换局时随 `RecBook` 一起重置。
     save_claim: Option<u64>,
-    /// **回合 → 这一场战斗打到过的最大游戏时钟**（`BattleController.m_realPlayTime`，秒；ADR-0160）。
-    /// 读到的就是精确的「从开打到现在」，取最大值即最终时长（不再按 poll 累加墙钟）。
+    /// **回合 → 已经结束的几段战斗之和 + 当前这一段**（秒；`m_realPlayTime`，ADR-0160 / 0256）。
+    /// 只在战斗阶段（4 / 5 / 6）累计，离开战斗阶段就封口（ADR-0256）。
     battle_secs: std::collections::BTreeMap<i32, f32>,
     /// 已经写过 `[battle] R<n> 结束` 的回合（同上，写最终时钟）。
     battle_done: std::collections::BTreeSet<i32>,
-    /// **正在打的那一场**：`(BattleController 地址, 回合, 这一拍读到的秒数)`。
-    /// 地址变了 = 换了一场（新一场从 0 起算），用来把旧钟的尾巴截掉。
-    battle_seg: Option<(usize, i32, f32)>,
+    /// **还没封口的那一段战斗**（ADR-0256）：`bc / 回合 / 真实钟 / 游戏钟 / 是否入场待定`。
+    ///
+    /// 同一场比赛里 `BattleController` 会被整个复用，地址不再能区分每段战斗；
+    /// 真正切段的信号是「钟回落到接近 0」。入场第一段可能是备战带出来的尾巴，
+    /// 所以先记成待定（provisional），第一次回落时整段丢掉；之后同一回合里的回落
+    /// （例如联防）才累加（ADR-0162 / 0163 / 0256）。
+    battle_seg: Option<BattleClockSeg>,
     /// **回合 → 已经结束的那几段战斗之和**（同一回合多段时累加）。
     battle_base: std::collections::BTreeMap<i32, f32>,
     /// **回合 → 游戏内战斗时长**（秒，`s_fixedPlayTime`，ADR-0163）。
     game_secs: std::collections::BTreeMap<i32, f32>,
-    /// 正在打的那一场的游戏钟：`(BattleController 地址, 回合, 这一拍读到的秒数)`。
-    game_seg: Option<(usize, i32, f32)>,
     /// 回合 → 已经结束的那几段游戏钟之和。
     game_base: std::collections::BTreeMap<i32, f32>,
     /// **由对局结束状态推断的奖杯数**（`settlement::trophy_from_settle`，PRTS 奖杯表；ADR-0206）。
@@ -12950,14 +13220,17 @@ impl RecBook {
         self.absorb_at(round, boards, escapes, in_match, self_index, 0)
     }
 
-    /// 与 `absorb` 相同，外加这一拍的**阶段**（`AutoChessGameStateType`）—— 布阵锁定用（ADR-0117）。
-    /// 记「这一回合实际打了多久」：按 **BattleController 地址**分段，取每段的游戏时钟（ADR-0162）。
+    /// 记「这一回合实际打了多久」（ADR-0160 / 0162 / 0163 / 0256）。
     ///
-    /// 为什么不能直接取最大值：换场时旧的 `BattleController` 还会多活几拍，那几拍读到的
-    /// 是**上一场**的钟（2026-12-11 实机 R15 开打读到 204 s，其实是 R14 的；新一场从 0 起算，
-    /// 结算 148 s）。地址一变就截断：把上一段的最后值记进它的回合，新一段从当前值重新起算。
+    /// **只在战斗阶段（4 作战 / 5 联防 / 6 首领战）累计**；一离开战斗阶段就把当前段封口
+    /// （`close_battle_seg`），备战 / 结算期间游戏钟再怎么涨都不再写进来 —— 2026-12-27 04:30
+    /// 那局 R14 只打了约 28 s，R15 备战 3.5 min 里钟涨到 208 s，旧实现把这截算进了 R14。
     ///
-    /// 返回 `true` = 这是**新的一段**（调用方写一行 `[battle]` 诊断）。
+    /// 同一把 `BattleController` 整局复用，切段靠**钟回落**而不是地址：
+    /// 刚进入战斗阶段的第一段可能是备战带出来的尾巴（`provisional`），第一次回落时整段丢掉；
+    /// 之后的回落（同一回合多段战斗，例如联防）把上一段加进 `*_base`，新一段接上。
+    ///
+    /// 返回 `true` = 开了新的一段（调用方写一行 `[battle]` 诊断）。
     fn absorb_phase(
         &mut self,
         round: i32,
@@ -12965,6 +13238,8 @@ impl RecBook {
         clock: Option<(usize, f32, Option<f32>)>,
     ) -> bool {
         if !matches!(state, 4 | 5 | 6) || !(1..=15).contains(&round) {
+            // 离开战斗阶段 = 这一场结束：封口，之后备战 / 结算里的钟涨爱涨多久都不算
+            self.close_battle_seg();
             return false;
         }
         let Some((bc, t, g)) = clock else { return false };
@@ -12973,106 +13248,100 @@ impl RecBook {
         }
         let g = g.filter(|v| v.is_finite() && *v >= 0.0);
 
-        // 游戏钟（`s_fixedPlayTime`）与真实钟同一段：只增、取最大；切段时累加。
-        let write_game = |this: &mut Self, seg_round: i32, seg_bc: usize, gv: f32| {
-            let last = match this.game_seg {
-                Some((gbc, grow, glast)) if gbc == seg_bc && grow == seg_round => glast,
-                _ => gv,
-            };
-            let v = last.max(gv);
-            this.game_seg = Some((seg_bc, seg_round, v));
-            let base = this.game_base.get(&seg_round).copied().unwrap_or(0.0);
-            this.game_secs.insert(seg_round, base + v);
-        };
-        let close_game = |this: &mut Self, seg_bc: usize, seg_round: i32| {
-            if let Some((gbc, grow, glast)) = this.game_seg {
-                if gbc == seg_bc && grow == seg_round {
-                    *this.game_base.entry(seg_round).or_insert(0.0) += glast;
-                    this.game_seg = None;
-                }
-            }
-        };
-
-        if let Some((seg_bc, seg_round, last)) = self.battle_seg {
-            if seg_bc == bc && seg_round == round {
-                // 回合没变、但钟回落：这是**真正开打**（之前的值是备战 / 入场），
-                // 丢掉复位前的值，从当前值重新起算 —— 否则短战斗会记成备战的时长。
-                let game_reset = match (g, self.game_seg) {
-                    (Some(gv), Some((gbc, grow, glast)))
-                        if gbc == bc && grow == round =>
-                    {
-                        gv + 0.5 < glast
+        if let Some(seg) = self.battle_seg {
+            if seg.bc == bc && seg.round == round {
+                // 确认过的段只认「两个钟都明显回落」（游戏钟先掉、实时钟晚一拍的那一拍照常取 max）。
+                // 入场待定段还认「回到开打附近」：回落后下一拍可能因为扫描慢了半拍落在 1~3 s。
+                let fresh = t < 3.0 && g.map_or(true, |v| v < 6.0);
+                let both_drop = t + 0.5 < seg.real
+                    && match (seg.game, g) {
+                        (Some(last), Some(now)) => now + 0.5 < last,
+                        _ => true,
+                    };
+                // 确认过的段不认 fresh（刚回落后 t 还小，连续几拍都 < 3 s 会把同一段反复切开）
+                let reset = both_drop || (seg.provisional && fresh);
+                if reset {
+                    // 入场待定段（多半是上一场 / 备战带出来的钟）整段丢掉；
+                    // 已经确认过的段（例如主战斗之后的联防）累加。
+                    if !seg.provisional {
+                        *self.battle_base.entry(round).or_insert(0.0) += seg.real;
+                        if let Some(gv) = seg.game {
+                            *self.game_base.entry(round).or_insert(0.0) += gv;
+                        }
                     }
-                    _ => false,
-                };
-                if t + 0.5 < last || game_reset {
-                    self.battle_seg = Some((bc, round, t));
-                    self.battle_secs.insert(round, t);
+                    self.battle_seg = Some(BattleClockSeg {
+                        bc,
+                        round,
+                        real: t,
+                        game: g,
+                        provisional: false,
+                    });
+                    let rb = self.battle_base.get(&round).copied().unwrap_or(0.0);
+                    self.battle_secs.insert(round, rb + t);
+                    let gb = self.game_base.get(&round).copied().unwrap_or(0.0);
                     if let Some(gv) = g {
-                        self.game_seg = Some((bc, round, gv));
-                        self.game_secs.insert(round, gv);
+                        self.game_secs.insert(round, gb + gv);
+                    } else if gb > 0.0 {
+                        self.game_secs.insert(round, gb);
                     } else {
-                        self.game_seg = None;
+                        self.game_secs.remove(&round);
                     }
                     return true;
                 }
-                // 还是同一场：时钟只增（暂停时可能停住），取最大
-                let v = last.max(t);
-                self.battle_seg = Some((seg_bc, seg_round, v));
-                let base = self.battle_base.get(&seg_round).copied().unwrap_or(0.0);
-                self.battle_secs.insert(seg_round, base + v);
-                if let Some(gv) = g {
-                    write_game(self, seg_round, seg_bc, gv);
-                }
-                return false;
-            }
-            if seg_bc == bc {
-                // **同一个 BattleController 跨回合复用**（2026-12-11 01:53 那局整局同一个 bc）：
-                // 回合已经翻了，但旧钟还会多活几拍。旧钟的尾巴仍归上一回合；等钟掉下来
-                // （新一场从 0 起算）再切段。钟已经很小也直接当新段，避免上一段恰好也很短。
-                let game_reset = match (g, self.game_seg) {
-                    (Some(gv), Some((gbc, grow, glast)))
-                        if gbc == bc && grow == seg_round =>
-                    {
-                        gv + 0.5 < glast || gv < 1.0
-                    }
-                    _ => false,
+                // 同一段：各自取最大（游戏钟可能先掉到 0，但实时钟还在旧值 ——
+                // 这一拍不能把旧游戏钟冲掉，等两钟都回落才切段）。
+                let real = seg.real.max(t);
+                let game = match (seg.game, g) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
                 };
-                if t + 0.5 < last || t < 1.0 || game_reset {
-                    *self.battle_base.entry(seg_round).or_insert(0.0) += last;
-                    close_game(self, seg_bc, seg_round);
-                    self.battle_seg = Some((bc, round, t));
-                    let base = self.battle_base.get(&round).copied().unwrap_or(0.0);
-                    self.battle_secs.insert(round, base + t);
-                    if let Some(gv) = g {
-                        self.game_seg = Some((bc, round, gv));
-                        let gbase = self.game_base.get(&round).copied().unwrap_or(0.0);
-                        self.game_secs.insert(round, gbase + gv);
-                    }
-                    return true;
-                }
-                let v = last.max(t);
-                self.battle_seg = Some((seg_bc, seg_round, v));
-                let base = self.battle_base.get(&seg_round).copied().unwrap_or(0.0);
-                self.battle_secs.insert(seg_round, base + v);
-                if let Some(gv) = g {
-                    write_game(self, seg_round, seg_bc, gv);
+                self.battle_seg = Some(BattleClockSeg { real, game, ..seg });
+                let rb = self.battle_base.get(&round).copied().unwrap_or(0.0);
+                self.battle_secs.insert(round, rb + real);
+                if let Some(gv) = game {
+                    let gb = self.game_base.get(&round).copied().unwrap_or(0.0);
+                    self.game_secs.insert(round, gb + gv);
                 }
                 return false;
             }
-            // 换了一场：上一段的最后值已经写进它的回合；新一段从 0 起算
-            *self.battle_base.entry(seg_round).or_insert(0.0) += last;
-            close_game(self, seg_bc, seg_round);
+            // 换回合 / 换战斗实例：旧段先封口（不再追加），新一段从头记
+            self.close_battle_seg();
         }
-        self.battle_seg = Some((bc, round, t));
-        let base = self.battle_base.get(&round).copied().unwrap_or(0.0);
-        self.battle_secs.insert(round, base + t);
+
+        // 新开一段。刚进战斗阶段时读到的钟可能是备战带出来的：先当待定段，
+        // 等第一次回落再丢；如果整场都没回落（HUD 中途接上），封口时照样算它。
+        let provisional = !(t < 3.0 && g.map_or(true, |v| v < 6.0));
+        self.battle_seg = Some(BattleClockSeg { bc, round, real: t, game: g, provisional });
+        let rb = self.battle_base.get(&round).copied().unwrap_or(0.0);
+        self.battle_secs.insert(round, rb + t);
         if let Some(gv) = g {
-            self.game_seg = Some((bc, round, gv));
-            let gbase = self.game_base.get(&round).copied().unwrap_or(0.0);
-            self.game_secs.insert(round, gbase + gv);
+            let gb = self.game_base.get(&round).copied().unwrap_or(0.0);
+            self.game_secs.insert(round, gb + gv);
         }
         true
+    }
+
+    /// 把当前还没封口的战斗段计入它所属回合，然后清空当前段（ADR-0256）。
+    ///
+    /// 只在**离开战斗阶段**或**换回合 / 换实例**时调。待定段也计入（HUD 中途接上时
+    /// 可能整场都等不到一次回落）；「待定段丢掉」只发生在同一段里的第一次回落。
+    fn close_battle_seg(&mut self) {
+        let Some(seg) = self.battle_seg.take() else { return };
+        *self.battle_base.entry(seg.round).or_insert(0.0) += seg.real;
+        let rb = self.battle_base.get(&seg.round).copied().unwrap_or(0.0);
+        self.battle_secs.insert(seg.round, rb);
+        if let Some(gv) = seg.game {
+            *self.game_base.entry(seg.round).or_insert(0.0) += gv;
+            let gb = self.game_base.get(&seg.round).copied().unwrap_or(0.0);
+            self.game_secs.insert(seg.round, gb);
+        } else {
+            let gb = self.game_base.get(&seg.round).copied().unwrap_or(0.0);
+            if gb > 0.0 {
+                self.game_secs.insert(seg.round, gb);
+            }
+        }
     }
 
     /// `(玩家序号, 实例 id)` → 棋子 id。自己序号已知就只看自己那行；未知时全表找、**唯一才用**
@@ -14703,12 +14972,12 @@ struct Probes {
     /// **和链上阶段头对得上**的状态候选（`state` / `round` / `forceEndTs` 全对上）。
     ///
     /// 单列一份、**不设上限**：这一批天然只有个位数（同一拍客户端就那么一两份），
-    /// 而 `status` 那批动辄六万个、每线程只收两万个 —— 真正那份排在后面就被截掉了
+    /// 而 `status` 那批在高压下能撞到 100,000/线程 的上限（ADR-0258）—— 真正那份排在后面就会被截掉
     /// （2026-12-10 那局：`状态=62003 状态名=0`，整局读不到层数）。
     status_chain: Vec<(usize, u64)>,
     /// **类指针就是本进程那个状态类**的候选（ADR-0149）。
     ///
-    /// 单列一份、**不设 20,000 上限**：类指针在一个进程里稳定，同一拍这类对象只有个位数；
+    /// 单列一份、**不设普通候选的上限**：类指针在一个进程里稳定，同一拍这类对象只有个位数；
     /// 普通候选被两万条截掉时，这一批照样能把它带回来（2026-12-10 03:0x 那局）。
     status_exact: Vec<(usize, u64)>,
     /// `AutoChessBattleSceneChangeStatusDn`（302）实例（ADR-0152）：每局 1~2 个，
@@ -14871,9 +15140,9 @@ fn status_chain_match(buf: &[u8], p: usize, head: (i32, i32, i64)) -> bool {
 enum StatusBucket {
     /// 首字 == 本进程的状态类指针：不设上限，选型最先取（ADR-0149）
     Exact,
-    /// 与链上阶段头对得上：不设 20,000 上限（ADR-0148）
+    /// 与链上阶段头对得上：不设普通候选上限（ADR-0148）
     Chain,
-    /// 普通形状候选：仍旧 20,000/线程（老口径，只作兜底）
+    /// 普通形状候选：100,000/线程（ADR-0258 从 20,000 放宽；只作兜底）
     Plain,
     /// 三个桶都满了 / 不匹配：丢掉
     Drop,
@@ -14894,7 +15163,10 @@ fn status_bucket(
 ) -> StatusBucket {
     const EXACT_CAP: usize = 4096;
     const CHAIN_CAP: usize = 4096;
-    const PLAIN_CAP: usize = 20_000;
+    // 普通形状候选的兜底。20,000/线程 在高压实测里会被打满（`状态=20000`），
+    // 而真身排在截断线之后时，这一趟就选不出状态对象（输出 / 出怪一起空）。
+    // 放宽到 100,000/线程：多出的只是几 MB 的 Vec，换掉的是整局读不到状态的风险。
+    const PLAIN_CAP: usize = 100_000;
     if status_class != 0 && v == status_class && exact_n < EXACT_CAP {
         return StatusBucket::Exact;
     }
@@ -14905,6 +15177,24 @@ fn status_bucket(
         return StatusBucket::Plain;
     }
     StatusBucket::Drop
+}
+
+/// 一次扫描只带回状态对象时，还要不要再全量找一遍场景 / DataCenter。
+///
+/// 原来的条件要求「这一局以前见过强身份」（`had_strong`）。但 HUD 中途接入、或上一轮扫描
+/// 没走完就只剩状态对象时，`had_strong` 仍是 `false`：只拿到状态就被采用，缺的 DataCenter
+/// 再也没有重扫来补 —— 状态 / 回合在，输出却整场读不到（`view=0 self=0 shown=0`）。
+/// 所以没见过强身份时也要试：只要状态在而 DataCenter 不在，就清提示全量找几次；
+/// 从没见过强身份的「准备阶段只有 DataCenter」不会命中这一条（没有状态）。
+#[cfg(any(target_os = "windows", test))]
+fn should_retry_weak_scan(
+    had_strong: bool,
+    strong: bool,
+    has_status: bool,
+    has_center: bool,
+    weak_scans: u32,
+) -> bool {
+    !strong && weak_scans < 3 && (had_strong || (has_status && !has_center))
 }
 
 /// **一遍扫**：读一遍堆，同时收三类候选（ADR-0137）。
@@ -15006,7 +15296,7 @@ fn probes_in(
                             StatusBucket::Exact => out.status_exact.push((va, v)),
                             // 与链上阶段头对得上：不设上限（ADR-0148）
                             StatusBucket::Chain => out.status_chain.push((va, v)),
-                            // 普通形状候选：老口径，20,000/线程
+                            // 普通形状候选：100,000/线程（ADR-0258）
                             StatusBucket::Plain => out.status.push((va, v)),
                             StatusBucket::Drop => {}
                         }
@@ -16111,6 +16401,11 @@ fn find_status_only(
             }
         }
     }
+    // ---- 静态链（ADR-0259）：服务静态单例 → 协议列表 → 当前 ChangeStatusDn ----
+    // 比提示窗口扫描便宜得多（几十次点读）；链断了再走下面的提示 / 放宽扫描。
+    if let Some((sva, cls)) = status_from_service_chain(h) {
+        return Some((sva, cls));
+    }
     if hint.is_empty() {
         return None;
     }
@@ -16357,21 +16652,24 @@ fn scan_scope(
 
     // ---- ②a 类指针（ADR-0149 / ADR-0152）：全量档按名字认一次，之后整个进程一直用 ----
     //
-    // 一次认三个类：状态类（候选桶用）＋ 302 / 300 协议类（协议锚点用）。名字串在映射区、
-    // 类结构在私有堆，相距约 1 GB，所以必须拆开扫；三个名字共用一遍扫描。
+    // 一次认四个类：状态类（候选桶用）＋ 302 / 300 协议类（协议锚点用）＋
+    // `AutoChessService`（服务静态单例链入口，ADR-0259）。名字串在映射区、
+    // 类结构在私有堆，相距约 1 GB，所以必须拆开扫；四个名字共用一遍扫描。
     // 认出来之后还会写进 `classes.txt`（ADR-0152），HUD 重启不用再认。
     let mut status_class = STATUS_CLASS.load(Ordering::SeqCst);
     let mut proto_class = PROTO_CLASS.load(Ordering::SeqCst);
     let mut allstate_class = ALLSTATE_CLASS.load(Ordering::SeqCst);
+    let mut service_class = SERVICE_CLASS.load(Ordering::SeqCst);
     let mut status_is_srv = false;
-    if (status_class == 0 || proto_class == 0) && full_scope {
+    if (status_class == 0 || proto_class == 0 || service_class == 0) && full_scope {
         let now = now_ms();
         if now.saturating_sub(LAST_STATUS_CLASS_TRY_MS.load(Ordering::SeqCst)) > 60_000 {
             LAST_STATUS_CLASS_TRY_MS.store(now, Ordering::SeqCst);
-            const NAMES: [&str; 3] = [
+            const NAMES: [&str; 4] = [
                 "AutoChessBattleSceneStatus",
                 "AutoChessBattleSceneChangeStatusDn",
                 "AutoChessBattleSceneAllStateSyncDn",
+                "AutoChessService",
             ];
             let module = w::regions_module(handle);
             let mut classes = class_from_names_split(handle, &module, all, &NAMES);
@@ -16394,6 +16692,15 @@ fn scan_scope(
                     }
                     1 if proto_class == 0 => proto_class = cls,
                     2 if allstate_class == 0 => allstate_class = cls,
+                    3 if service_class == 0 => {
+                        // 同名候选不止一个：要命名空间是 `AutoChess.Server` 那个真类
+                        let ns = w::rd_u64(handle, cls as usize + 0x18)
+                            .and_then(|p| read_cstr(handle, p, 96))
+                            .unwrap_or_default();
+                        if ns.contains("AutoChess.Server") {
+                            service_class = cls;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -16406,12 +16713,15 @@ fn scan_scope(
             if allstate_class != 0 {
                 ALLSTATE_CLASS.store(allstate_class, Ordering::SeqCst);
             }
-            if status_class != 0 || proto_class != 0 {
+            if service_class != 0 {
+                SERVICE_CLASS.store(service_class, Ordering::SeqCst);
+            }
+            if status_class != 0 || proto_class != 0 || service_class != 0 {
                 save_classes(handle);
             }
             #[cfg(debug_assertions)]
             eprintln!(
-                "[scan] 类指针 = status 0x{status_class:X} / proto 0x{proto_class:X} / allstate 0x{allstate_class:X}（按名字认出）"
+                "[scan] 类指针 = status 0x{status_class:X} / proto 0x{proto_class:X} / allstate 0x{allstate_class:X} / service 0x{service_class:X}（按名字认出）"
             );
         }
     }
@@ -20267,26 +20577,29 @@ fn list_i32(h: w::Handle, list_va: u64, max: usize) -> Vec<i32> {
     crate::memread::list_i32(&LiveMem(h), list_va, max)
 }
 
-/// **站位表** → `[(instId, position)]`（ADR-0107）。
+/// **站位表** → `[(instId, position, direction)]`（ADR-0107 / ADR-0257）。
 ///
 /// 客户端 `PlayerBattleData.chessPositionInfos@0x28` / 服务端 prep 条目 `positions@0x40` 是
 /// **同一个类**（`ChessPositionInfo`）：`instId@0x10 · position@0x14 · chessType@0x18 · direction@0x1C`。
-/// `position` **按原值返回，不过滤**：非负 = 上阵、负数 = 备战区，符号就是唯一要用的信息。
+/// `position` / `direction` 都**按原值返回，不过滤**：`position` 非负 = 上阵、负数 = 备战区；
+/// `direction` 只留给记录，界面不解释。
 ///
 /// 只收 `instId > 0` 且不重复的条目 —— 指错对象时宁可空着（空表 = 「没读到」，
 /// 界面会退回老口径），也不把垃圾当站位。
 #[cfg(target_os = "windows")]
-fn positions_of_list(h: w::Handle, lp: u64) -> Vec<(i32, i32)> {
-    let mut out: Vec<(i32, i32)> = Vec::new();
+fn positions_of_list(h: w::Handle, lp: u64) -> Vec<(i32, i32, i32)> {
+    let mut out: Vec<(i32, i32, i32)> = Vec::new();
     for p in list_items(h, lp, 64) {
         let p = p as usize;
         let (Some(inst), Some(pos)) = (w::rd_i32(h, p + 0x10), w::rd_i32(h, p + 0x14)) else {
             continue;
         };
-        if inst <= 0 || out.iter().any(|(i, _)| *i == inst) {
+        // 朝向与 position 同一条：读不到就留 -1，不因为朝向没读到而丢掉这条 position。
+        let direction = w::rd_i32(h, p + 0x1C).unwrap_or(-1);
+        if inst <= 0 || out.iter().any(|(i, _, _)| *i == inst) {
             continue;
         }
-        out.push((inst, pos));
+        out.push((inst, pos, direction));
     }
     out
 }
@@ -21098,6 +21411,178 @@ mod stale_status_tests {
 }
 
 #[cfg(test)]
+mod service_chain_tests {
+    use std::collections::BTreeMap;
+
+    use crate::memread::MemSource;
+
+    use super::{status_from_service_chain_in, ALLSTATE_STATUS_OFF, PROTO_STATUS_OFF};
+
+    const NOW: i64 = 1_800_000_000;
+    const SVC_CLASS: u64 = 0x10_0000;
+    const SERVICE_BASE: u64 = 0x10_0100;
+    const CORE_BASE: u64 = 0x10_0200;
+    const PROTO_CLASS: u64 = 0x10_0300;
+    const ALL_CLASS: u64 = 0x10_0400;
+    const STATUS_CLASS: u64 = 0x10_0500;
+    const STATIC_FIELDS: usize = 0x11_0000;
+    const SERVICE: usize = 0x20_0000;
+    const MODE: usize = 0x20_0200;
+    const SERVER: usize = 0x20_0400;
+    const PROCESSOR: usize = 0x20_0600;
+    const SUITE: usize = 0x20_0800;
+    const LIST: usize = 0x20_0A00;
+    const ITEMS: usize = 0x20_0C00;
+    const PROTO: usize = 0x20_1000;
+    const ALLSTATE: usize = 0x20_1200;
+    const STATUS: usize = 0x20_1400;
+    const PLAYERS_LIST: usize = 0x20_1600;
+    const ENEMIES_LIST: usize = 0x20_1700;
+
+    struct FakeMem {
+        bytes: BTreeMap<usize, u8>,
+        strings: BTreeMap<u64, String>,
+    }
+
+    impl FakeMem {
+        fn put_u64(&mut self, addr: usize, v: u64) {
+            for (i, b) in v.to_le_bytes().iter().enumerate() {
+                self.bytes.insert(addr + i, *b);
+            }
+        }
+        fn put_i32(&mut self, addr: usize, v: i32) {
+            for (i, b) in v.to_le_bytes().iter().enumerate() {
+                self.bytes.insert(addr + i, *b);
+            }
+        }
+        fn put_string(&mut self, addr: u64, s: &str) {
+            // 类名 / 命名空间是 C 字符串（裸字节 + NUL），不是 il2cpp String 对象。
+            for (i, b) in s.as_bytes().iter().enumerate() {
+                self.bytes.insert(addr as usize + i, *b);
+            }
+            self.bytes.insert(addr as usize + s.len(), 0);
+        }
+    }
+
+    impl MemSource for FakeMem {
+        fn read(&self, addr: usize, buf: &mut [u8]) -> Option<usize> {
+            let mut got = 0;
+            while got < buf.len() {
+                match self.bytes.get(&(addr + got)) {
+                    Some(b) => {
+                        buf[got] = *b;
+                        got += 1;
+                    }
+                    None => break,
+                }
+            }
+            if got == 0 {
+                None
+            } else {
+                Some(got)
+            }
+        }
+        fn string(&self, va: u64) -> Option<String> {
+            self.strings.get(&va).cloned()
+        }
+    }
+
+    fn class_struct(m: &mut FakeMem, cls: u64, name: &str, name_va: u64) {
+        m.put_u64(cls as usize + 0x10, name_va);
+        m.put_string(name_va, name);
+    }
+
+    /// 搭一份对局中的最小对象图：类 → 父类 → 父类 → 静态 s_instance → … → status。
+    fn fixture() -> FakeMem {
+        let mut m = FakeMem {
+            bytes: BTreeMap::new(),
+            strings: BTreeMap::new(),
+        };
+        class_struct(&mut m, SVC_CLASS, "AutoChessService", 0x30_0000);
+        class_struct(&mut m, PROTO_CLASS, "AutoChessBattleSceneChangeStatusDn", 0x30_0100);
+        class_struct(&mut m, ALL_CLASS, "AutoChessBattleSceneAllStateSyncDn", 0x30_0200);
+        class_struct(&mut m, STATUS_CLASS, "AutoChessBattleSceneStatus", 0x30_0300);
+        m.put_u64(SVC_CLASS as usize + 0x58, SERVICE_BASE);
+        m.put_u64(SERVICE_BASE as usize + 0x58, CORE_BASE);
+        m.put_u64(CORE_BASE as usize + 0xB8, STATIC_FIELDS as u64);
+        m.put_u64(STATIC_FIELDS, SERVICE as u64);
+        m.put_u64(SERVICE, SVC_CLASS);
+        m.put_u64(SERVICE + 0x28, MODE as u64);
+        m.put_u64(MODE + 0x28, SERVER as u64);
+        m.put_u64(SERVER + 0x38, PROCESSOR as u64);
+        m.put_u64(PROCESSOR + 0x18, SUITE as u64);
+        m.put_u64(SUITE + 0x18, LIST as u64);
+        m.put_u64(LIST + 0x10, ITEMS as u64);
+        m.put_i32(LIST + 0x18, 2);
+        m.put_u64(ITEMS + 0x20, PROTO as u64);
+        m.put_u64(ITEMS + 0x28, ALLSTATE as u64);
+        m.put_u64(PROTO, PROTO_CLASS);
+        m.put_u64(PROTO + PROTO_STATUS_OFF, STATUS as u64);
+        m.put_u64(ALLSTATE, ALL_CLASS);
+        m.put_u64(ALLSTATE + ALLSTATE_STATUS_OFF, 0);
+        m.put_u64(STATUS, STATUS_CLASS);
+        m.put_i32(STATUS + 0x14, 3);
+        m.put_i32(STATUS + 0x18, 5);
+        m.put_u64(STATUS + 0x20, (NOW + 60) as u64);
+        m.put_u64(STATUS + 0x28, PLAYERS_LIST as u64);
+        m.put_u64(STATUS + 0x30, ENEMIES_LIST as u64);
+        for lp in [PLAYERS_LIST, ENEMIES_LIST] {
+            m.put_u64(lp + 0x10, ITEMS as u64);
+            m.put_i32(lp + 0x18, 0);
+        }
+        m
+    }
+
+    fn run(
+        m: &FakeMem,
+        proto_class: u64,
+        allstate_class: u64,
+        match_start: i64,
+    ) -> Option<(usize, u64)> {
+        status_from_service_chain_in(m, SVC_CLASS, proto_class, allstate_class, NOW, match_start)
+    }
+
+    #[test]
+    fn 静态链能点到当前状态对象() {
+        let m = fixture();
+        assert_eq!(
+            run(&m, PROTO_CLASS, ALL_CLASS, NOW - 1000),
+            Some((STATUS, STATUS_CLASS))
+        );
+        // 类指针还不知道（旧缓存 / 首次）：按协议类名也能找到
+        assert_eq!(
+            run(&m, 0, 0, NOW - 1000),
+            Some((STATUS, STATUS_CLASS))
+        );
+    }
+
+    #[test]
+    fn 非对局或断链时返回空() {
+        let mut m = fixture();
+        m.put_u64(STATIC_FIELDS, 0);
+        assert_eq!(run(&m, PROTO_CLASS, ALL_CLASS, NOW - 1000), None);
+    }
+
+    #[test]
+    fn 初始份也能兜底且要过新鲜度闸门() {
+        let mut m = fixture();
+        m.put_u64(PROTO + PROTO_STATUS_OFF, 0); // 302 的当前份还没到
+        m.put_u64(ALLSTATE + ALLSTATE_STATUS_OFF, STATUS as u64);
+        assert_eq!(
+            run(&m, PROTO_CLASS, ALL_CLASS, NOW - 1000),
+            Some((STATUS, STATUS_CLASS))
+        );
+        // 过期（state=3，截止时刻停在 5 分钟前）→ 不采用
+        let mut old = fixture();
+        old.put_u64(STATUS + 0x20, (NOW - 3600) as u64);
+        assert_eq!(run(&old, PROTO_CLASS, ALL_CLASS, NOW - 1000), None);
+        // 上一局的对象（截止时刻早于本局开赛）→ 不采用
+        let m = fixture();
+        assert_eq!(run(&m, PROTO_CLASS, ALL_CLASS, NOW + 3600), None);
+    }
+}
+
+#[cfg(test)]
 mod build_gate_tests {
     use super::{contract, judge_fingerprint, pick_candidate};
 
@@ -21374,7 +21859,8 @@ mod rec_round_tests {
         assert!(v.get("game_secs").is_none(), "不许漏出 snake_case");
     }
 
-    /// 战斗时长按 **BattleController 地址**分段：旧钟多活的几拍归上一回合，新一场从 0 起算。
+    /// 战斗时长按 **BattleController 地址**分段：换实例 = 新的一段（ADR-0162）。
+    /// 离开战斗阶段就封口，下一回合备战里的钟再高也不改写上一回合（ADR-0256）。
     #[cfg(target_os = "windows")]
     #[test]
     fn 回合战斗时长按战斗实例分段() {
@@ -21384,9 +21870,9 @@ mod rec_round_tests {
         assert!(b.absorb_phase(14, 6, Some((1, 50.0, None)))); // 第一场
         b.absorb_phase(14, 6, Some((1, 120.0, None)));
         assert_eq!(b.battle_secs.get(&14), Some(&120.0));
-        // R15 头几拍旧钟还在：仍归 R14，且把最后值补上
-        assert!(!b.absorb_phase(15, 6, Some((1, 150.0, None))));
-        assert_eq!(b.battle_secs.get(&14), Some(&150.0));
+        // 离开战斗阶段 → 封口；R15 备战里钟涨到 150 不再改写 R14
+        assert!(!b.absorb_phase(15, 3, Some((1, 150.0, None))));
+        assert_eq!(b.battle_secs.get(&14), Some(&120.0));
         assert!(!b.battle_secs.contains_key(&15));
         // 新一场（地址变了）：从 0 起算，归 R15
         assert!(b.absorb_phase(15, 6, Some((2, 0.4, None))));
@@ -21395,7 +21881,8 @@ mod rec_round_tests {
         assert_eq!(b.battle_secs.get(&15), Some(&42.5));
     }
 
-    /// 同一个 `BattleController` 跨回合复用时：旧钟尾巴归上一回合，钟掉下来才切到新回合。
+    /// 同一个 `BattleController` 跨回合复用时：上一场离开战斗阶段就封口；下一回合
+    /// 刚进战斗读到的是上一场多活的钟（待定），钟回落后丢掉它、从新值起算（ADR-0163 / 0256）。
     #[cfg(target_os = "windows")]
     #[test]
     fn 同一战斗实例跨回合按钟回落切段() {
@@ -21405,11 +21892,14 @@ mod rec_round_tests {
         b.absorb_phase(1, 6, Some((1, 50.0, Some(85.0))));
         assert_eq!(b.battle_secs.get(&1), Some(&50.0));
         assert_eq!(b.game_secs.get(&1), Some(&85.0));
-        // R2 头几拍旧钟还在（55 > 50）：仍归 R1，不写 R2
-        assert!(!b.absorb_phase(2, 6, Some((1, 55.0, Some(92.0)))));
-        assert_eq!(b.battle_secs.get(&1), Some(&55.0));
-        assert_eq!(b.game_secs.get(&1), Some(&92.0));
-        assert!(!b.battle_secs.contains_key(&2));
+        // 第 1 回合战斗结束 → 封口
+        assert!(!b.absorb_phase(2, 3, Some((1, 55.0, Some(92.0)))));
+        assert_eq!(b.battle_secs.get(&1), Some(&50.0));
+        assert_eq!(b.game_secs.get(&1), Some(&85.0));
+        // R2 头几拍同一个实例读到的是上一场多活的钟：待定，不回头改 R1
+        assert!(b.absorb_phase(2, 6, Some((1, 55.0, Some(92.0)))));
+        assert_eq!(b.battle_secs.get(&1), Some(&50.0));
+        assert_eq!(b.game_secs.get(&1), Some(&85.0));
         // 新一场从 0 起算：钟回落 → 切到 R2
         assert!(b.absorb_phase(2, 6, Some((1, 0.4, Some(0.6)))));
         assert_eq!(b.battle_secs.get(&2), Some(&0.4));
@@ -21434,6 +21924,84 @@ mod rec_round_tests {
         b.absorb_phase(1, 6, Some((1, 42.0, Some(63.0))));
         assert_eq!(b.battle_secs.get(&1), Some(&42.0));
         assert_eq!(b.game_secs.get(&1), Some(&63.0));
+    }
+
+    /// 战斗一离开战斗阶段就封口：备战期间游戏钟照涨，也不能再写进上一回合，更不能把
+    /// 上一场的尾巴带进下一回合。2026-12-27 04:30 那局：R14 只打了约 28 s，
+    /// R15 备战 3.5 分钟后进入战斗时读到同一把钟的 208.76 s，旧实现把它记进了 R14。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 战斗结束后冻结时长_备战钟涨不再记上一回合() {
+        use super::RecBook;
+        let mut b = RecBook::default();
+        // R14 入场：先读到上一场 / 备战带下来的 37.37 s（不算数），回落之后才真正开打
+        assert!(b.absorb_phase(14, 6, Some((1, 37.4, Some(37.37)))));
+        b.absorb_phase(14, 6, Some((1, 0.23, Some(0.20))));
+        b.absorb_phase(14, 6, Some((1, 24.5, Some(45.0))));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        // 离开 boss 战 → 立刻封口，最后的 24.5 / 45.0 就是 R14 的终值
+        assert!(!b.absorb_phase(15, 3, Some((1, 52.6, Some(92.0)))));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        // 备战期间这把钟照涨（实测 game 到 203.6 / real 到 208.76），一拍都不许算
+        assert!(!b.absorb_phase(15, 3, Some((1, 200.0, Some(203.6)))));
+        assert!(!b.absorb_phase(15, 3, None));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        assert!(!b.battle_secs.contains_key(&15));
+        // R15 进入战斗，先读到的是沿用下来的 208.76 / 203.6 —— 这是准备阶段的钟，
+        // 既不能再写 R14，也不能当 R15 的时长
+        assert!(b.absorb_phase(15, 6, Some((1, 208.76, Some(203.6)))));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        // 钟回落到 0 才算真正开打
+        b.absorb_phase(15, 6, Some((1, 0.55, Some(0.03))));
+        b.absorb_phase(15, 6, Some((1, 40.58, Some(63.05))));
+        assert_eq!(b.battle_secs.get(&15), Some(&40.58));
+        assert_eq!(b.game_secs.get(&15), Some(&63.05));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        // 结算（state 7）同样封口：last 之后的任何读都不再改时长
+        assert!(!b.absorb_phase(15, 7, Some((1, 40.7, Some(63.1)))));
+        assert_eq!(b.battle_secs.get(&15), Some(&40.58));
+        assert_eq!(b.game_secs.get(&15), Some(&63.05));
+    }
+
+    /// 同一回合里的**真实多段战斗**（作战 → 联防，都是战斗阶段）要累加；
+    /// 只有「第一次回落前」的入场段才因为可能是备战尾巴而丢掉（ADR-0162 / 0163 / 0256）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 同回合多段战斗累加_联防不再覆盖主战斗() {
+        use super::RecBook;
+        let mut b = RecBook::default();
+        // 入场读到上一场留下的 37.37 / 37.4：先记作待定段，回落时整段丢掉
+        assert!(b.absorb_phase(3, 4, Some((1, 37.4, Some(37.37)))));
+        assert!(b.absorb_phase(3, 4, Some((1, 0.23, Some(0.20)))));
+        assert_eq!(b.battle_secs.get(&3), Some(&0.23));
+        assert_eq!(b.game_secs.get(&3), Some(&0.2));
+        // 主战斗到 52.58 / 92.0
+        b.absorb_phase(3, 4, Some((1, 52.58, Some(92.0))));
+        assert_eq!(b.battle_secs.get(&3), Some(&52.58));
+        assert_eq!(b.game_secs.get(&3), Some(&92.0));
+        // 联防开始：游戏钟先掉到 0、实时钟这一拍还停在 52.58（实测会差一拍）。
+        // 这一拍不能把主战斗的 92.0 冲掉；下一拍两边都回落才切段。
+        assert!(!b.absorb_phase(3, 5, Some((1, 52.58, Some(0.0)))));
+        assert_eq!(b.battle_secs.get(&3), Some(&52.58));
+        assert_eq!(b.game_secs.get(&3), Some(&92.0));
+        assert!(b.absorb_phase(3, 5, Some((1, 0.57, Some(0.53)))));
+        assert!((*b.battle_secs.get(&3).unwrap() - (52.58 + 0.57)).abs() < 0.001);
+        assert!((*b.game_secs.get(&3).unwrap() - (92.0 + 0.53)).abs() < 0.001);
+        // 联防打到 28.5 / 28.45；离开战斗阶段 → 封口，两段相加
+        b.absorb_phase(3, 5, Some((1, 28.5, Some(28.45))));
+        assert!(!b.absorb_phase(4, 3, Some((1, 30.0, Some(30.0)))));
+        let real = *b.battle_secs.get(&3).unwrap();
+        let game = *b.game_secs.get(&3).unwrap();
+        assert!((real - (52.58 + 28.5)).abs() < 0.001, "real={real}");
+        assert!((game - (92.0 + 28.45)).abs() < 0.001, "game={game}");
+        // 离开之后备战的钟再怎么涨都不算
+        b.absorb_phase(4, 3, Some((1, 80.0, Some(160.0))));
+        assert_eq!(b.battle_secs.get(&3), Some(&real));
+        assert_eq!(b.game_secs.get(&3), Some(&game));
     }
 
     /// 游戏钟 `s_fixedPlayTime` 是 32.32 定点：低 32 位小数，除数 `2^32`。
@@ -21754,6 +22322,46 @@ mod rec_round_tests {
         assert_eq!(round.chess.len(), 1);
         assert_eq!(round.chess[0].id, "chess_b", "保留进入战斗后的那一拍");
         assert!(round.chess[0].pos > 0, "上阵 / 备战区没被翻回去");
+    }
+
+    /// 朝向原值也要入记录（ADR-0257）：与 `pos` 一起随回合布阵快照保存、锁定，
+    /// 序列化后的键名是 `direction`。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 朝向原值随布阵入记录并锁定() {
+        use super::{RecBoard, RecBook, RecChess};
+        let board = |pos: i32, direction: i32| RecBoard {
+            index: 1,
+            hp: 20,
+            connect: Some(true),
+            chess: vec![RecChess {
+                id: "chess_a".into(),
+                pos,
+                direction,
+                pos_known: true,
+                kind: 0,
+                inst: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut b = RecBook::default();
+        // 进首领战：可信站位 → 覆盖并锁定
+        b.absorb_at(14, vec![board(262152, 1)], vec![], true, 1, 6);
+        // 之后的备战 / 结算读到另一份布阵（棋子挪了位置也转了向）→ 不许覆盖
+        b.absorb_at(14, vec![board(262153, 3)], vec![], true, 1, 3);
+        let snap = b.snapshot(1);
+        let round = snap.players[0]
+            .rounds
+            .iter()
+            .find(|r| r.round == 14)
+            .expect("R14 那一行");
+        assert_eq!(round.chess[0].direction, 1, "保留进战斗那一拍的朝向");
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            v["players"][0]["rounds"][0]["chess"][0]["direction"], 1,
+            "朝向原值进存档，键名是 direction"
+        );
     }
 
     /// 每回合生命首末：同一回合第一次读到记 `hpStart`，之后刷 `hpEnd` —— 两者之差就是掉血。
@@ -22445,7 +23053,7 @@ mod merge_rounds_tests {
         const CLS: u64 = 0x3185_800D0;
         // 类指针命中：哪怕普通候选已经顶满，也照样收
         assert_eq!(
-            status_bucket(CLS, CLS, false, 0, 0, 20_000),
+            status_bucket(CLS, CLS, false, 0, 0, 100_000),
             StatusBucket::Exact
         );
         // 链上对不上（滞后一拍）也不影响：这一批本来就不看链
@@ -22455,20 +23063,20 @@ mod merge_rounds_tests {
         );
         // 不是这个类：退回链上 / 普通桶
         assert_eq!(
-            status_bucket(0x1234, CLS, true, 0, 0, 20_000),
+            status_bucket(0x1234, CLS, true, 0, 0, 100_000),
             StatusBucket::Chain
         );
         assert_eq!(
-            status_bucket(0x1234, CLS, false, 0, 0, 19_999),
+            status_bucket(0x1234, CLS, false, 0, 0, 99_999),
             StatusBucket::Plain
         );
         assert_eq!(
-            status_bucket(0x1234, CLS, false, 0, 0, 20_000),
+            status_bucket(0x1234, CLS, false, 0, 0, 100_000),
             StatusBucket::Drop
         );
         // 还不知道类指针（0）：老口径，链上优先
         assert_eq!(
-            status_bucket(0x1234, 0, true, 0, 0, 20_000),
+            status_bucket(0x1234, 0, true, 0, 0, 100_000),
             StatusBucket::Chain
         );
         // 类指针那一桶自身的防御性上限满了，才轮到别的桶
@@ -22478,16 +23086,44 @@ mod merge_rounds_tests {
         );
     }
 
-    /// 类指针跨 HUD 重启缓存（ADR-0152）：写出去的三个地址能原样读回来。
+    /// 只拿到状态对象时要不要继续全量找上下文（ADR-0258）。
+    ///
+    /// 高压复现：重启 HUD 后 worker 从没见过 scene / root（`had_strong=false`），
+    /// 只选到了 status、`center=false` 就被采用，之后 layout 读不到 DataCenter，
+    /// 从 R2 到 R6 输出一直为 0。没见过强身份也必须再找几次。
+    #[test]
+    fn 只选中状态对象时继续全量补上下文() {
+        use super::should_retry_weak_scan;
+        // 加压复现现场：没见过强身份、只有 status、没有 DataCenter → 要重扫
+        assert!(should_retry_weak_scan(false, false, true, false, 0));
+        // 连试 3 次仍然只有 status → 认了（R15 场景本就会没，不能无限全量）
+        assert!(!should_retry_weak_scan(false, false, true, false, 3));
+        // 准备阶段只有 DataCenter（没有 status）：不该为了找强身份空转
+        assert!(!should_retry_weak_scan(false, false, false, true, 0));
+        // 有状态也有 DataCenter：输出有来源，不必重扫
+        assert!(!should_retry_weak_scan(false, false, true, true, 0));
+        // 这一局见过强身份、后来只扫到状态：沿用原来的 3 次重扫
+        assert!(should_retry_weak_scan(true, false, true, true, 2));
+        assert!(!should_retry_weak_scan(true, false, true, true, 3));
+        // 强身份还在：第 0 次也不重扫
+        assert!(!should_retry_weak_scan(false, true, true, false, 0));
+    }
+
+    /// 类指针跨 HUD 重启缓存（ADR-0152；ADR-0259 加了服务类）：写出去的四个地址能原样读回来。
     #[test]
     fn 类指针缓存能往返() {
-        let s = super::render_classes(0x3185_800D0, 0x2A12_3450, 0x2A12_3460);
+        let s = super::render_classes(0x3185_800D0, 0x2A12_3450, 0x2A12_3460, 0x7B39_B100);
         assert_eq!(
             super::parse_classes(&s),
-            (0x3185_800D0, 0x2A12_3450, 0x2A12_3460)
+            (0x3185_800D0, 0x2A12_3450, 0x2A12_3460, 0x7B39_B100)
         );
-        assert_eq!(super::parse_classes("status=0x10\n"), (0x10, 0, 0));
-        assert_eq!(super::parse_classes("垃圾=zzz\n"), (0, 0, 0));
+        assert_eq!(super::parse_classes("status=0x10\n"), (0x10, 0, 0, 0));
+        // 旧格式（没有 service 行）照样能读
+        assert_eq!(
+            super::parse_classes("status=0x10\nproto=0x20\nallstate=0x30\n"),
+            (0x10, 0x20, 0x30, 0)
+        );
+        assert_eq!(super::parse_classes("垃圾=zzz\n"), (0, 0, 0, 0));
     }
 
     /// 协议槽偏移（ADR-0152）：302 读 `+0x18`，300 读 `+0x18+0x48`。

@@ -236,6 +236,10 @@
 | [`adr/0253-upstream-release-tags.md`](./adr/0253-upstream-release-tags.md) | ADR-0253：阵容版标签标明上游版本和独立编号 | 后续正式发布使用 `v上游版本-阵容版编号`。现有 `v0.6.0` 对应 `v0.2.4-6`，表示基于上游 `v0.2.4` 的第 6 版。保留历次已发布标签和下载链接。 |
 | [`adr/0254-game-shop-targets.md`](./adr/0254-game-shop-targets.md) | ADR-0254：游戏画面上方显示当前阵容的商店目标 | 信息窗「设置 → 实况窗卡片 → 游戏内抓卡提醒」默认关闭。开启时，在游戏画面上方居中显示当前商店仍需抓取的干员名和价格。沿用已有商店记录和透明路线窗，不增加截图识别。 |
 | [`adr/0255-lineup-equipment.md`](./adr/0255-lineup-equipment.md) | ADR-0255：阵容通用装备与干员配装提醒 | 阵容可选通用装备，也可以为固定干员、任选组成员和道中干员分别设置优先或候选装备。实况窗检查持有和穿戴，商店与游戏内抓卡提醒共用缺少的装备名单。装备不改变阵容评分、排除条件或干员成型计数。 |
+| [`adr/0256-battle-duration-freeze-after-combat.md`](./adr/0256-battle-duration-freeze-after-combat.md) | ADR-0256：战斗结束时冻结时长，实况 DPS 沿用该回合的记录 | 战斗时长只在作战、联防和首领战期间累计。离开战斗后，该回合的时长固定下来，实况输出卡沿用该回合的游戏内时长计算 DPS。 |
+| [`adr/0257-record-chess-direction.md`](./adr/0257-record-chess-direction.md) | ADR-0257：对局记录保留棋子朝向原值 | 每回合的布阵快照保留棋子朝向原值 `RecChess.direction`，没有读到时记为 `-1`。记录视图透传这一字段，界面显示保持不变。 |
+| [`adr/0258-status-candidate-cap-and-weak-rescan.md`](./adr/0258-status-candidate-cap-and-weak-rescan.md) | ADR-0258：对局状态不完整时继续读取本局信息 | 高负载时扩大对局状态的查找范围。只读到部分状态时继续补齐本局信息，让回合、出怪和输出可以恢复显示。 |
+| [`adr/0259-status-via-service-static-chain.md`](./adr/0259-status-via-service-static-chain.md) | ADR-0259：对局状态失效时优先重新读取当前状态 | 在首次获取状态、切换回合或已有状态失效时，优先尝试直接读取本局状态。无法确认数据属于当前对局时，沿用原有的查找流程。 |
 
 
 ## guides —— 操作手册
