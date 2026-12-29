@@ -44,7 +44,7 @@
 - **阵容推荐（[ADR-0244](docs/adr/0244-lineup-presets-and-ban-recommendations.md) / [ADR-0246](docs/adr/0246-lineup-ban-screen-conditions-and-ceiling-logic.md) / [ADR-0247](docs/adr/0247-lineup-transfer-boss-enemy-and-live-tracking.md)）**：在 Ban 选 / 选策略阶段识别到本局禁用盟约、首领与 3 类特训时即同步推导对应被禁干员（进局后再叠加服务端个人禁人表），
   根据必需盟约、必禁条件、忌遇首领或特训与干员条件筛选阵容。触发「上限变化」时按规则下调梯度或扣分。
   对局中联动我方场上/备战区与当前备战商店，实时标注已持有 `✓`、待凑精锐 `×N` 与商店在售高亮 `店`。
-- **[游戏内抓卡提醒](docs/adr/0254-game-shop-targets.md)** 默认关闭。在信息窗的「设置 → 实况窗卡片」开启后，游戏画面上方会列出当前阵容仍需抓取的干员和价格，包括道中干员。支持 1920×1080 游戏窗口和无边框全屏，尺寸不符时实况窗会提示，恢复后自动继续。
+- **[游戏内抓卡提醒](docs/adr/0254-game-shop-targets.md)** 默认关闭。在信息窗「设置 → 实况窗卡片」中勾选「阵容推荐」的「显示」，再开启「游戏内抓卡提醒」。备战商店刷出仍需抓取的干员时，游戏画面上方会显示名字和价格，包括道中干员。支持游戏画面为 1920×1080 物理像素的窗口或铺满显示器的无边框全屏。尺寸不符时实况窗会提示，恢复后自动继续。独占全屏可能遮住提醒。
 
 <p align="center">
   <img src="docs/images/readme/live.png" width="320" alt="实况窗：本局首领、盟约、出现回合、本回合出怪与干员输出">
@@ -116,11 +116,11 @@
 
 到 **[最新发布页](https://github.com/284126794/StrongholdProtocolHud/releases/latest)** 选择安装器或绿色单文件。也可以在本仓 **Actions → `release`** 的 Artifacts 中下载。两者与上游原版共享 `%APPDATA%\com.arknights.strongholdhud\` 数据目录，原有配置与对局记录会自动继承。
 
-发布标签 `v0.2.4-6` 表示基于上游 `v0.2.4` 的阵容版第 6 版，对应已发布的 [v0.6.0](https://github.com/284126794/StrongholdProtocolHud/releases/tag/v0.6.0)。安装器和自检沿用 `0.6.0`，已安装的玩家无需重复下载。
+发布标签 `v0.2.4-7` 表示基于上游 `v0.2.4` 的阵容版第 7 版。阵容版独立编号，安装器和自检显示内部版本 `0.7.0`。已安装 [v0.6.0](https://github.com/284126794/StrongholdProtocolHud/releases/tag/v0.6.0) 的玩家可先退出 HUD，再直接覆盖安装。
 
 | 形态 | 体积 | 说明 |
 |---|---|---|
-| `StrongholdProtocolHud_0.6.0_x64-setup.exe` | 约 62 MB | 安装到 `C:\Program Files\StrongholdProtocolHud`，带开始菜单 / 桌面快捷方式 / 卸载项，缺 WebView2 时会自动补 |
+| `StrongholdProtocolHud_0.7.0_x64-setup.exe` | 约 62 MB | 安装到 `C:\Program Files\StrongholdProtocolHud`，带开始菜单 / 桌面快捷方式 / 卸载项，缺 WebView2 时会自动补 |
 | `stronghold-hud.exe` | 约 72 MB | 绿色单文件：放哪都能双击；没有卸载项，防火墙规则要自己删 |
 
 发布页另附 `SHA256SUMS.txt`（两个发行件的 sha256）与构建来源证明。
