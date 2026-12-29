@@ -6937,6 +6937,14 @@ check(
       liveLineupBlock.includes("activeLineup.effectiveScore") &&
       lineupTabTpl.includes("ev.effectiveScore"),
   );
+  const cardToggle = lineupTabTpl.match(/<button\b[^>]*class="lt-card-toggle"[^>]*>/)?.[0] ?? "";
+  check(
+    "阵容列表默认收起，按阵容 ID 单独切换明细，操作区独立（ADR-0252）",
+    lineupTabVue.includes("expandedIds = ref(new Set<string>())") &&
+      cardToggle.includes(':aria-expanded="expandedIds.has(p.id)"') &&
+      /@click="[^"]*\.delete\(p\.id\)[^"]*\.add\(p\.id\)/.test(cardToggle) &&
+      /<\/button>\s*<[^>]*class="lt-acts"[\s\S]*?v-if="expandedIds\.has\(p\.id\)"/.test(lineupTabTpl),
+  );
   check(
     "实况窗阵容推荐卡边界（ADR-0244 §4）：仅桌面实况窗渲染（!IS_OBS）、DOM 内自绘下拉（无原生 <select>）、遵守 ADR-0063",
     /showsHere\('lineup'\) && !IS_OBS && liveCardOn\('lineup'\)/.test(hudSrc) &&

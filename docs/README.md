@@ -232,6 +232,7 @@
 | [`adr/0249-lineup-shop-priority-and-competition.md`](./adr/0249-lineup-shop-priority-and-competition.md) | ADR-0249：商店抓卡优先级、本局停追与同名干员竞争 | 实况窗「阵容推荐」优先突出商店里的必要干员，允许本局停追单名干员或结束道中抓卡，并按本回合布阵显示持有同名干员的队友人数。 |
 | [`adr/0250-hud-bond-member-bans.md`](./adr/0250-hud-bond-member-bans.md) | ADR-0250：实况窗点开盟约查看干员禁用情况 | 桌面实况窗「盟约」卡里的主要盟约和附加盟约都可以点开，在卡内显示该盟约本局未禁、已禁的干员和人数。禁用状态与信息窗棋子图鉴同步。 |
 | [`adr/0251-lineup-score-mode.md`](./adr/0251-lineup-score-mode.md) | ADR-0251：阵容推荐切换梯度制与分数制 | 阵容编辑和实况窗共用一个可切换、可保存的评分模式。默认沿用梯度制。分数制按本局得分从高到低推荐，同分保留预设顺序。 |
+| [`adr/0252-lineup-card-folding.md`](./adr/0252-lineup-card-folding.md) | ADR-0252：阵容列表默认收起，按套展开 | 信息窗「阵容编辑」列表中的阵容默认收起。点阵容名称或左侧箭头只切换这一套，可同时展开多套对照。 |
 
 
 ## guides —— 操作手册

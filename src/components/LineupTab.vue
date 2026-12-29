@@ -83,10 +83,16 @@ function markAvatarBad(charId: string) {
 }
 
 const confirmRemoveId = ref<string | null>(null);
+const expandedIds = ref(new Set<string>());
 watch(
   () => props.lineups,
-  () => {
+  (lineups) => {
     confirmRemoveId.value = null;
+    if (!expandedIds.value.size) return;
+    const remaining = new Set(lineups.map((p) => p.id));
+    for (const id of expandedIds.value) {
+      if (!remaining.has(id)) expandedIds.value.delete(id);
+    }
   },
 );
 
@@ -173,8 +179,11 @@ const lineupCards = computed(() => {
   const evalById = new Map(props.evaluated.map((e) => [e.preset.id, e]));
   return props.lineups.map((p) => {
     const ev = props.banReady ? evalById.get(p.id) : undefined;
-    const changes = ev && !ev.excluded ? formatLineupChanges(ev, nameLookup, props.scoreMode) : [];
-    return { p, ev, changes };
+    const drop = ev && !ev.excluded ? (props.scoreMode ? ev.totalPenalty : ev.totalDrop) : 0;
+    const changes = ev && !ev.excluded && expandedIds.value.has(p.id)
+      ? formatLineupChanges(ev, nameLookup, props.scoreMode)
+      : [];
+    return { p, ev, drop, changes };
   });
 });
 
@@ -928,34 +937,38 @@ defineExpose({ submitSave });
 
       <div v-else class="lt-list">
         <article
-          v-for="({ p, ev, changes }, idx) in lineupCards"
+          v-for="({ p, ev, drop, changes }, idx) in lineupCards"
           :key="p.id"
           class="lt-card"
-          :class="{
-            excluded: ev?.excluded,
-            dropped: ev && !ev.excluded && (scoreMode ? ev.totalPenalty : ev.totalDrop) > 0,
-          }"
+          :class="{ excluded: ev?.excluded, dropped: drop > 0 }"
         >
           <div class="lt-card-head">
-            <span v-if="scoreMode" class="lt-tier score">
-              {{ ev && !ev.excluded ? ev.effectiveScore : (p.score ?? tierScoreOf(p.tier)) }} 分
-            </span>
-            <span
-              v-else
-              class="lt-tier"
-              :class="`is-t${Math.min(
-                ev && !ev.excluded ? ev.effectiveRank : LINEUP_TIERS.indexOf(p.tier),
-                4,
-              )}`"
+            <button
+              type="button"
+              class="lt-card-toggle"
+              :aria-expanded="expandedIds.has(p.id)"
+              @click="expandedIds.has(p.id) ? expandedIds.delete(p.id) : expandedIds.add(p.id)"
             >
-              {{ ev && !ev.excluded ? ev.effectiveTier : p.tier }}
-            </span>
-            <strong class="lt-card-name">{{ p.name }}</strong>
-            <span v-if="ev && !ev.excluded && !changes.length" class="lt-status ok">
-              本局可用
-            </span>
-
-            <span class="grow" />
+              <span v-if="scoreMode" class="lt-tier score">
+                {{ ev && !ev.excluded ? ev.effectiveScore : (p.score ?? tierScoreOf(p.tier)) }} 分
+              </span>
+              <span
+                v-else
+                class="lt-tier"
+                :class="`is-t${Math.min(
+                  ev && !ev.excluded ? ev.effectiveRank : LINEUP_TIERS.indexOf(p.tier),
+                  4,
+                )}`"
+              >
+                {{ ev && !ev.excluded ? ev.effectiveTier : p.tier }}
+              </span>
+              <strong class="lt-card-name" :title="p.name">{{ p.name }}</strong>
+              <span v-if="ev?.excluded" class="lt-status bad">已排除</span>
+              <span v-else-if="drop > 0" class="lt-status warn">
+                {{ scoreMode ? `扣${drop}分` : `降${drop}档` }}
+              </span>
+              <span v-else-if="ev" class="lt-status ok">本局可用</span>
+            </button>
             <div class="lt-acts">
               <button
                 type="button"
@@ -999,6 +1012,7 @@ defineExpose({ submitSave });
             </div>
           </div>
 
+          <template v-if="expandedIds.has(p.id)">
           <div
             v-if="ev && (ev.excluded || changes.length)"
             class="lt-status-banner"
@@ -1216,6 +1230,7 @@ defineExpose({ submitSave });
 
           <!-- 运营思路摘要 -->
           <p v-if="p.notes" class="lt-notes-preview">{{ p.notes }}</p>
+          </template>
         </article>
       </div>
     </template>
@@ -2148,6 +2163,36 @@ defineExpose({ submitSave });
   align-items: center;
   gap: 7px;
 }
+.lt-card-toggle {
+  display: flex;
+  flex: 1 1 170px;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ia-text-3);
+  font: inherit;
+  cursor: pointer;
+}
+.lt-card-toggle::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.lt-card-toggle[aria-expanded="true"]::before {
+  transform: rotate(45deg);
+}
+.lt-card-toggle:hover,
+.lt-card-toggle:focus-visible {
+  color: var(--ia-text);
+}
 .lt-tier {
   flex: none;
   padding: 1px 6px;
@@ -2176,11 +2221,15 @@ defineExpose({ submitSave });
   color: #a5dfba;
 }
 .lt-card-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 13px;
   font-weight: 600;
   color: var(--ia-text);
 }
 .lt-status {
+  flex: none;
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 10.5px;
@@ -2201,18 +2250,26 @@ defineExpose({ submitSave });
 }
 .lt-status-banner.warn {
   border-left: 2px solid rgba(226, 176, 78, 0.72);
+}
+.lt-status.warn,
+.lt-status-banner.warn {
   background: rgba(226, 176, 78, 0.12);
   color: #ebd08f;
 }
 .lt-status-banner.bad {
   border-left: 2px solid rgba(214, 106, 94, 0.72);
+}
+.lt-status.bad,
+.lt-status-banner.bad {
   background: rgba(214, 106, 94, 0.12);
   color: #e29b93;
 }
 .lt-acts {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  margin-left: auto;
 }
 .lt-act {
   height: 24px;
