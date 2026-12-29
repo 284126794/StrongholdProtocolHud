@@ -4,7 +4,7 @@
  *   · 列表态：展示已保存的预设阵容（顺序可上移 / 下移、复制、编辑、两步删除），
  *     对局已识别禁用信息时同步标出每套阵容的本局状态（可用 / 降档 / 扣分 / 已排除）；
  *   · 编辑态：设置名称、优先级梯度或分数、必需盟约与盟约任选组、
- *     干员需求与干员任选组、道中抓卡、上限变化降档规则、推荐开局策略与运营思路文本。
+ *     干员需求与干员任选组、道中抓卡、装备需求、上限变化降档规则、推荐开局策略与运营思路文本。
  *
  * 文案遵循 ADR-0063：只保留状态与数据标签，不写操作引导或内部 ID。
  */
@@ -35,6 +35,7 @@ import {
   type LineupTier,
 } from "../lineupModel";
 import type { EnemyTypeOption } from "../hudModel";
+import { equipSlotsOf } from "../hudRecords";
 import BandIcon from "./BandIcon.vue";
 import HudIcon from "./HudIcon.vue";
 
@@ -341,6 +342,61 @@ function isCharBanned(charId: string): boolean {
 // ── 编辑态本地副本 ──
 const form = ref<LineupPreset>(createEmptyLineupPreset("draft"));
 
+// 通用装备和各类成员共用一份归属列表，编辑和展开预设时都按这个顺序显示。
+function equipmentOwners(p: LineupPreset) {
+  return [
+    { label: "通用装备", target: p },
+    ...p.members.map((m) => ({ label: `固定 · ${charNameOf(m.charId)}`, target: m })),
+    ...p.memberGroups.flatMap((g, i) =>
+      g.members.map((m) => ({ label: `任选 #${i + 1} · ${charNameOf(m.charId)}`, target: m })),
+    ),
+    ...p.transitMembers.map((m) => ({ label: `道中 · ${charNameOf(m.charId)}`, target: m })),
+  ];
+}
+
+const equipmentById = computed(() => {
+  const pool = new Map<string, { name: string; tier: number; permanent: boolean }>();
+  // 普通和金色共用 charId，也有仅金色的装备。
+  for (const item of props.chesses?.trapChesses ?? []) {
+    if (!item.charId || !item.charName || pool.has(item.charId)) continue;
+    pool.set(item.charId, { name: item.charName, tier: item.tier ?? 0, permanent: item.trapDuration !== 0 });
+  }
+  return pool;
+});
+const equipmentPoolOpen = ref(false);
+const equipmentQuery = ref("");
+const filteredEquipment = computed(() => {
+  const keyword = equipmentQuery.value.trim().toLowerCase();
+  return [...equipmentById.value]
+    .filter(([, item]) => item.name.toLowerCase().includes(keyword))
+    .sort(([, a], [, b]) => a.tier - b.tier);
+});
+const draftOwners = computed(() => equipmentOwners(form.value));
+const equipmentOwnerIndex = ref(0);
+// 成员删除或组号变化时跟随原对象。同名干员出现在不同组里也各自配装。
+watch(draftOwners, (owners, previous) => {
+  const selected = previous[equipmentOwnerIndex.value]?.target;
+  equipmentOwnerIndex.value = Math.max(0, owners.findIndex((o) => o.target === selected));
+});
+const equipmentTarget = computed(() => draftOwners.value[equipmentOwnerIndex.value].target);
+const pickedEquipment = computed(() => new Set(equipmentTarget.value.equipment?.map((e) => e.itemId)));
+const equipmentSlotWarning = computed(() => {
+  const target = equipmentTarget.value;
+  if (!("charId" in target)) return "";
+  const slots = equipSlotsOf(target.charId);
+  const count = target.equipment?.filter((e) => e.priority && equipmentById.value.get(e.itemId)?.permanent).length ?? 0;
+  return count > slots ? `优先 ${count} 件 · 装备栏 ${slots} 格` : "";
+});
+
+function toggleEquipment(itemId: string) {
+  const target = equipmentTarget.value;
+  const items = (target.equipment ??= []);
+  const index = items.findIndex((e) => e.itemId === itemId);
+  if (index < 0) items.push({ itemId });
+  else items.splice(index, 1);
+  if (!items.length) delete target.equipment;
+}
+
 interface ScoreLimit {
   key: string;
   label: string;
@@ -464,6 +520,9 @@ watch(
     opAddFilter.value = [];
     opNoCore.value = false;
     opFilterGroup.value = "";
+    equipmentPoolOpen.value = false;
+    equipmentQuery.value = "";
+    equipmentOwnerIndex.value = 0;
     bandPickerOpen.value = false;
     bandQuery.value = "";
   },
@@ -802,7 +861,11 @@ function buildNormalizedDraft(): LineupPreset {
         need: Math.min(g.members.length, Math.max(1, g.need)),
         required: g.required !== false,
         penalty: g.penalty,
-        members: g.members.map((m) => (m.elite ? { charId: m.charId, elite: true } : { charId: m.charId })),
+        members: g.members.map(({ charId, elite, equipment }) => ({
+          charId,
+          ...(elite ? { elite: true } : {}),
+          ...(equipment?.length ? { equipment } : {}),
+        })),
       })),
     ceilingRules: raw.ceilingRules
       .filter(
@@ -1172,6 +1235,22 @@ defineExpose({ submitSave });
                   <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
                   <i v-if="isCharBanned(m.charId)" class="lt-badge ban">禁</i>
                 </span>
+              </span>
+            </div>
+          </div>
+
+          <div
+            v-for="(owner, i) in equipmentOwners(p).filter((o) => o.target.equipment?.length)"
+            :key="owner.label"
+            class="lt-row lt-equip-row"
+          >
+            <span class="lt-k">{{ i === 0 ? "装备" : "" }}</span>
+            <div class="lt-tags">
+              <span class="lt-target-tag">{{ owner.label }}</span>
+              <span v-for="item in owner.target.equipment" :key="item.itemId" class="lt-op">
+                <HudIcon kind="item" :name="item.itemId" :size="18" />
+                {{ equipmentById.get(item.itemId)?.name ?? "未知装备" }}
+                <i v-if="item.priority" class="lt-badge req">优先</i>
               </span>
             </div>
           </div>
@@ -2113,6 +2192,77 @@ defineExpose({ submitSave });
         </div>
       </div>
 
+      <div class="lt-block lt-equipment">
+        <div class="lt-sec-head">
+          <span class="lt-label">装备需求</span>
+          <select v-model="equipmentOwnerIndex" class="lt-input sm lt-equip-owner" aria-label="装备归属">
+            <option v-for="(owner, i) in draftOwners" :key="i" :value="i">
+              {{ owner.label }}{{ owner.target.equipment?.length ? ` · ${owner.target.equipment.length} 件` : "" }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="lt-mini-btn lt-equip-toggle"
+            :class="{ on: equipmentPoolOpen }"
+            :aria-expanded="equipmentPoolOpen"
+            @click="equipmentPoolOpen = !equipmentPoolOpen"
+          >
+            {{ equipmentPoolOpen ? "收起装备池" : "+ 选装备" }}
+          </button>
+        </div>
+        <div v-if="equipmentTarget.equipment?.length" class="lt-picked-ops lt-equip-picked">
+          <span
+            v-for="item in equipmentTarget.equipment"
+            :key="item.itemId"
+            class="lt-edit-op"
+            :class="{ priority: item.priority }"
+          >
+            <HudIcon kind="item" :name="item.itemId" :size="20" />
+            {{ equipmentById.get(item.itemId)?.name ?? "未知装备" }}
+            <button
+              type="button"
+              class="lt-flag"
+              :class="{ on: item.priority }"
+              :aria-pressed="!!item.priority"
+              :title="item.priority ? '改为候选' : '设为优先'"
+              @click="item.priority = !item.priority"
+            >
+              {{ item.priority ? "优先" : "候选" }}
+            </button>
+            <button
+              type="button"
+              class="lt-op-x"
+              :aria-label="`移除${equipmentById.get(item.itemId)?.name ?? '装备'}`"
+              @click="toggleEquipment(item.itemId)"
+            >×</button>
+          </span>
+        </div>
+        <span v-if="equipmentSlotWarning" class="lt-count lt-equip-warning">{{ equipmentSlotWarning }}</span>
+        <div v-if="equipmentPoolOpen" class="lt-pool-box">
+          <div class="lt-pool-bar">
+            <input v-model="equipmentQuery" type="search" class="lt-input sm grow" placeholder="筛选装备名" />
+            <span class="lt-count">{{ filteredEquipment.length }} 种</span>
+          </div>
+          <p v-if="!filteredEquipment.length" class="lt-muted">没有符合的装备</p>
+          <div v-else class="lt-pool-grid lt-equip-pool">
+            <button
+              v-for="[itemId, item] in filteredEquipment"
+              :key="itemId"
+              type="button"
+              class="lt-pool-tile"
+              :class="{ picked: pickedEquipment.has(itemId) }"
+              :aria-pressed="pickedEquipment.has(itemId)"
+              :title="`${item.name} · ${item.tier} 阶`"
+              @click="toggleEquipment(itemId)"
+            >
+              <HudIcon kind="item" :name="itemId" :size="24" />
+              <span class="lt-pool-name">{{ item.name }}</span>
+              <span class="lt-equip-tier">{{ item.tier }} 阶</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="lt-foot">
         <button type="button" class="lt-act" @click="emit('cancel')">取消</button>
         <button type="button" class="lt-act primary" @click="submitSave">保存阵容</button>
@@ -2965,6 +3115,34 @@ defineExpose({ submitSave });
   white-space: nowrap;
   text-align: center;
   font-size: 10px;
+}
+.lt-equip-owner {
+  flex: 1 1 145px;
+  min-width: 0;
+  cursor: pointer;
+}
+.lt-equip-picked .priority {
+  order: -1;
+  border-color: rgba(226, 176, 78, 0.62);
+}
+.lt-equip-pool {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 145px), 1fr));
+  max-height: 230px;
+}
+.lt-equip-pool .lt-pool-tile {
+  flex-direction: row;
+  gap: 5px;
+  padding: 4px 6px;
+}
+.lt-equip-pool .lt-pool-name {
+  text-align: left;
+  font-size: 11px;
+}
+.lt-equip-tier,
+.lt-equip-warning {
+  flex: none;
+  color: #ebd08f;
+  font-size: 11px;
 }
 .lt-foot {
   display: flex;

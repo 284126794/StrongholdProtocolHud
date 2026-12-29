@@ -7363,6 +7363,7 @@ check(
 {
   const {
     buildLineupCompetitionMap,
+    buildLineupEquipmentMap,
     buildLineupOwnedMap,
     buildLiveShopCharMap,
     encodeLineupShareCode,
@@ -7543,7 +7544,12 @@ check(
       mkPiece("ch_alt_n", 15, "char_alt", "备选干员", false),
       mkPiece("chess_char_5_diy1_a", 16, null, null, false),
     ],
-    trapChesses: [],
+    trapChesses: [
+      { chessId: "blade", identifier: 20, charId: "trap_blade", charName: "炎国短刀", itemType: "EQUIP", trapDuration: -1 },
+      { chessId: "blade_g", identifier: 21, charId: "trap_blade", charName: "炎国短刀", itemType: "EQUIP", trapDuration: -1, isGolden: true },
+      { chessId: "coin", identifier: 22, charId: "trap_coin", charName: "盟约之币", itemType: "EQUIP", trapDuration: 0 },
+      { chessId: "shield", identifier: 23, charId: "trap_shield", charName: "坚守盾牌", itemType: "EQUIP", trapDuration: -1 },
+    ],
     operators: [],
     players: [
       { index: 2, diy: [{ chessId: "chess_char_5_diy1_a", charId: "char_judge" }] },
@@ -7765,6 +7771,121 @@ check(
       offers[1].name === "铃兰" && offers[1].count === 1 && offers[1].price === 3 &&
       buildLiveShopCharMap({ ...newShop, currentRound: 5 }).size === 0,
     JSON.stringify(offers),
+  );
+
+  // 装备（ADR-0255）：通用目标、个人配装与商店提醒共享装备身份。
+  const blade = { itemId: "trap_blade" };
+  const coin = { itemId: "trap_coin" };
+  const shield = { itemId: "trap_shield" };
+  const [geared] = normalizeLineupPresets([{
+    ...trackPreset,
+    equipment: [blade, blade, coin, { itemId: "char_judge" }],
+    members: trackPreset.members.map((m) => m.charId === "char_judge"
+      ? { ...m, equipment: [{ ...blade, priority: true }] } : m),
+    memberGroups: [{ ...trackPreset.memberGroups[0], members: [
+      { charId: "char_vigil" }, { charId: "char_alt", equipment: [shield] },
+    ] }],
+    transitMembers: [{ charId: "char_lisa", equipment: [shield] }],
+  }]);
+  check(
+    "阵容装备（ADR-0255）：通用去重，固定、任选和道中保留个人配装，分享码与 JSON 往返一致",
+    geared.equipment.length === 2 && geared.members[1].equipment[0].priority &&
+      geared.memberGroups[0].members[1].equipment[0].itemId === shield.itemId &&
+      geared.transitMembers[0].equipment[0].itemId === shield.itemId &&
+      parseLineupsImport(JSON.stringify({ equipment: [blade] })).ok &&
+      [encodeLineupShareCode([geared]), exportLineupsJson([geared])].every((text) => {
+        const parsed = parseLineupsImport(text);
+        return parsed.ok && JSON.stringify(parsed.lineups) === JSON.stringify([geared]);
+      }),
+  );
+  const shopWithGear = {
+    ...newShop,
+    refreshes: [{ round: 4, seq: 3, goods: [
+      { slot: 0, chess: 20, price: 3 },
+      { slot: 1, chess: 21, price: 2 },
+      { slot: 2, chess: 22, price: 0 },
+      { slot: 3, chess: 23, price: 4 },
+      { slot: 4, chess: 12, price: 5 },
+    ] }],
+    buys: [{ round: 4, seq: 3, slot: 3, chess: 23, price: 4 }],
+  };
+  const gearPrep = { ...prep, equipment: new Map(), shop: buildLiveShopCharMap(shopWithGear) };
+  const wantGear = trackLineupProgress(geared, gearPrep);
+  const gearOffers = lineupShopTargets(geared, wantGear, trackResolver.charName);
+  check(
+    "装备商店（ADR-0255）：普通与金色同种只报一次，取最低价，优先、免费与买走槽正确，独立于干员成型数",
+    wantGear.doneCount === prog.doneCount && wantGear.totalCount === prog.totalCount &&
+      wantGear.shopHitCount === prog.shopHitCount && gearOffers.length === 3 &&
+      gearOffers.some((t) => t.equipment && t.name === "炎国短刀" && t.kind === "required" && t.count === 2 && t.price === 2) &&
+      gearOffers.some((t) => t.equipment && t.name === "盟约之币" && t.price === 0) &&
+      !gearPrep.shop.has(shield.itemId) && !buildLiveShopCharMap({ ...shopWithGear, currentRound: 5 }).size &&
+      !trackLineupProgress(geared, { ...gearPrep, equipment: undefined }).equipment.some((e) => e.inShop),
+    JSON.stringify(gearOffers),
+  );
+  const judge = { id: "ch_judge_n", kind: 0, inst: 31, pos: -1 };
+  const vigil = { id: "ch_vigil_n", kind: 0, inst: 32, pos: 1 };
+  const sword = { id: "blade_g", kind: 1, inst: 40, carrier: 0, pos: -1 };
+  const worn = { ...sword, carrier: judge.inst };
+  const coinUse = { round: 3, item: "coin", target: judge.id, itemInst: 41 };
+  const inBag = trackLineupProgress(geared, {
+    ...gearPrep, equipment: buildLineupEquipmentMap([judge, sword], 1, trackResolver),
+  }).equipment.find((e) => e.itemId === blade.itemId);
+  const misplaced = trackLineupProgress(geared, {
+    ...gearPrep, equipment: buildLineupEquipmentMap([vigil, { ...sword, carrier: vigil.inst }], 1, trackResolver),
+  }).equipment.find((e) => e.itemId === blade.itemId);
+  const held = buildLineupEquipmentMap([judge, worn], 1, trackResolver, [
+    coinUse, coinUse, { ...coinUse, item: "shield", itemInst: 42 },
+  ]);
+  const equipped = trackLineupProgress(geared, { ...gearPrep, equipment: held });
+  const onJudge = equipped.equipment.find((e) => e.itemId === blade.itemId);
+  check(
+    "穿戴检查（ADR-0255）：备战区待装、他人佩戴与目标佩戴分开判断，持有足够不重买",
+    inBag.owned === 1 && !inBag.inShop && inBag.pending.includes("char_judge") &&
+      misplaced.carriers.includes("char_vigil") && misplaced.pending.includes("char_judge") && !misplaced.inShop &&
+      onJudge.needed === 1 && !onJudge.pending.length && onJudge.carriers.includes("char_judge") && !onJudge.inShop,
+  );
+  check(
+    "装备使用（ADR-0255）：一次性使用按实例去重，常驻装备的旧使用记录不算持有",
+    equipped.equipment.find((e) => e.itemId === coin.itemId).used === 1 &&
+      equipped.equipment.find((e) => e.itemId === shield.itemId).missing &&
+      !lineupShopTargets(geared, equipped, trackResolver.charName).some((t) => t.equipment),
+  );
+  const forVigil = { ...geared, members: [{ charId: "char_vigil", equipment: [coin] }] };
+  const spent = { id: "coin", inst: coinUse.itemInst, kind: 1, pos: -1 };
+  const wrongUse = trackLineupProgress(forVigil, {
+    ...gearPrep, equipment: buildLineupEquipmentMap([judge, vigil, spent], 1, trackResolver, [coinUse]),
+  }).equipment.find((e) => e.itemId === coin.itemId);
+  const rightUse = trackLineupProgress(forVigil, {
+    ...gearPrep, equipment: buildLineupEquipmentMap([vigil], 1, trackResolver, [
+      coinUse, { ...coinUse, itemInst: 42, target: "", targetInst: vigil.inst },
+    ]),
+  }).equipment.find((e) => e.itemId === coin.itemId);
+  check(
+    "指定道具（ADR-0255）：用错人继续提醒，已用实例未移出背包也不重复计入，命中目标后停止",
+    wrongUse.owned === 0 && wrongUse.inShop && wrongUse.pending.includes("char_vigil") &&
+      !rightUse.inShop && !rightUse.missing && !rightUse.pending.length,
+  );
+  const duo = { ...geared, members: [...geared.members, { charId: "char_vigil", equipment: [blade] }] };
+  const doubleNeed = trackLineupProgress(duo, { ...gearPrep, equipment: held }).equipment.find((e) => e.itemId === blade.itemId);
+  const doubleDone = trackLineupProgress(duo, {
+    ...gearPrep, equipment: buildLineupEquipmentMap([judge, vigil, worn, { ...sword, inst: 43, carrier: vigil.inst }], 1, trackResolver),
+  }).equipment.find((e) => e.itemId === blade.itemId);
+  check(
+    "两名干员需要同种装备（ADR-0255）：一件只满足一人，通用目标不额外占一件，凑齐自动停止提示",
+    doubleNeed.needed === 2 && doubleNeed.inShop && doubleNeed.pending.join() === "char_vigil" &&
+      doubleDone.owned === 2 && !doubleDone.inShop && !doubleDone.pending.length,
+  );
+  const noTransit = trackLineupProgress(geared, { ...gearPrep, transitStopped: true });
+  const waitForGroup = trackLineupProgress(geared, { ...gearPrep, owned: new Map(), transitStopped: true });
+  const gearStopped = trackLineupProgress(geared, { ...gearPrep, stoppedCharIds: new Set([blade.itemId]) });
+  check(
+    "装备停追与组别（ADR-0255）：任选满足、道中结束和被禁都撤下对应需求，停追某种装备不影响干员",
+    !noTransit.equipment.some((e) => e.itemId === shield.itemId) &&
+      waitForGroup.equipment.some((e) => e.itemId === shield.itemId && e.targets.includes("char_alt")) &&
+      !trackLineupProgress(geared, { ...gearPrep, transitStopped: true, owned: new Map(), bannedCharIds })
+        .equipment.some((e) => e.itemId === shield.itemId) &&
+      gearStopped.members.char_judge.inShop && !gearStopped.equipment.find((e) => e.itemId === blade.itemId).inShop &&
+      wantGear.equipment.find((e) => e.itemId === blade.itemId).inShop,
   );
 
   // 6) 同一自选位由两名队友分别解析，多张同名棋子只算一家。

@@ -174,6 +174,7 @@ import TrophyBadge from "./TrophyBadge.vue";
 import {
   bannedCharIdsFromNet,
   buildLineupCompetitionMap,
+  buildLineupEquipmentMap,
   buildLineupOwnedMap,
   buildLiveShopCharMap,
   createEmptyLineupPreset,
@@ -189,6 +190,7 @@ import {
   type LineupMemberTrack,
   type LineupPreset,
   type LineupProgress,
+  type LineupShopOffer,
   type LineupShopTarget,
 } from "../lineupModel";
 import {
@@ -5556,6 +5558,27 @@ const liveOwnedCharMap = computed(() => {
   return buildLineupOwnedMap(chess, p.index, liveMatchChessResolver.value);
 });
 
+// 装备持仓与游戏内提醒只认当前对局，避免切局时短暂沿用旧记录。
+const liveLineupSnapshot = computed(() => {
+  const snapshot = live.value;
+  if (
+    snapshot?.phase !== "live" || !snapshot.running || snapshot.session?.endedAt || net.value?.endedAt ||
+    (snapshot.session?.seed && netScene.value?.stageSeed && snapshot.session.seed !== netScene.value.stageSeed) ||
+    seasonMismatch.value
+  ) return null;
+  return snapshot;
+});
+
+const liveEquipmentMap = computed(() => {
+  const snapshot = liveLineupSnapshot.value;
+  const round = snapshot?.status?.round;
+  const p = liveSelfRecPlayer.value;
+  if (!round || !p || p.index <= 0 || p.index !== (liveSelfIndex.value || snapshot.records?.selfIndex)) return;
+  const chess = p.chess.length ? p.chess : p.rounds.find((r) => r.round === round)?.chess;
+  if (!chess) return;
+  return buildLineupEquipmentMap(chess, p.index, liveMatchChessResolver.value, snapshot.records?.itemUses);
+});
+
 const liveLineupCompetition = computed(() =>
   buildLineupCompetitionMap(
     live.value?.records,
@@ -5589,7 +5612,7 @@ const liveLineupTrackingActive = computed(() =>
   ),
 );
 
-// 本局单人停追跟随干员，结束道中只影响道中行。切换预设或暂时读不到持仓时均保留。
+// 干员和装备各按自身标识停追，切换预设或暂时读不到持仓时均保留。
 const stoppedCharIds = ref(new Set<string>());
 const transitStopped = ref(false);
 
@@ -5751,11 +5774,18 @@ const lineupCharInfoMap = computed(() => {
 });
 
 function lineupCharNameOf(charId: string): string {
+  if (charId.startsWith("trap_")) return liveMatchChessResolver.value.charName(charId) ?? "未知装备";
   return lineupCharInfoMap.value.get(charId)?.name ?? charId;
 }
 
 function lineupBondNameOf(bondId: string): string {
   return bondById.value.get(bondId)?.name ?? bondId;
+}
+
+function lineupShopTip(offer: LineupShopOffer): string {
+  const parts = [`当前商店在售 ×${offer.count}`, `${offer.minPrice} 金`];
+  if (offer.frozen) parts.push("已冻结");
+  return parts.join(" · ");
 }
 
 function lineupCharTipOf(
@@ -5785,12 +5815,7 @@ function lineupCharTipOf(
         : `已持有 ×${o.normal}${elite ? "（待精锐）" : ""}`;
     lines.push(loc.length ? `${stateDesc} · ${loc.join(" / ")}` : stateDesc);
   }
-  if (track?.inShop && track.shop) {
-    const s = track.shop;
-    const shopBits = [`当前商店在售 ×${s.count}`, `${s.minPrice} 金`];
-    if (s.frozen) shopBits.push("已冻结");
-    lines.push(shopBits.join(" · "));
-  }
+  if (track?.inShop && track.shop) lines.push(lineupShopTip(track.shop));
   if (track) {
     for (const p of liveLineupCompetition.value.get(charId) ?? []) {
       const unknown = p.total - p.field - p.bench;
@@ -5881,6 +5906,7 @@ const activeLineupProgress = computed<LineupProgress | null>(() => {
   if (!cur) return null;
   return trackLineupProgress(cur.preset, {
     owned: liveOwnedCharMap.value,
+    equipment: liveEquipmentMap.value,
     shop: liveShopCharMap.value,
     bannedCharIds: lineupBannedCharIds.value,
     stoppedCharIds: stoppedCharIds.value,
@@ -5897,17 +5923,15 @@ if (IS_LIVE && !IS_OBS) {
       return null;
     }
     // 只用本局实际回合。机位未读到时沿用商店流水，明确切到手牌或其他视角就收起。
-    const snapshot = live.value;
+    const snapshot = liveLineupSnapshot.value;
     const status = snapshot?.status;
     const refreshes = snapshot?.records?.shopRefreshes;
     const phase = phaseFromPosType(cameraPosType.value);
     if (
-      snapshot?.phase !== "live" || !snapshot.running || snapshot.session?.endedAt || net.value?.endedAt ||
-      (snapshot.session?.seed && netScene.value?.stageSeed && snapshot.session.seed !== netScene.value.stageSeed) ||
       !status || status.round <= 0 || !LINEUP_SHOP_PREP_STATES.has(status.state) ||
       !refreshes?.length || refreshes[refreshes.length - 1].round !== status.round ||
       bountyPicking.value || (phase !== undefined && phase !== "prep_shop_open") ||
-      !lineupBanReady.value || seasonMismatch.value
+      !lineupBanReady.value
     ) return [];
     const preset = activeLineup.value?.preset;
     const progress = activeLineupProgress.value;
@@ -5961,6 +5985,33 @@ const activeLineupMemberRows = computed(() => {
       completion: "",
     },
   ].filter((row) => row.sections.some((section) => section.members.length));
+});
+
+const activeLineupEquipment = computed(() => {
+  const equipment = activeLineupProgress.value?.equipment ?? [];
+  const rows = equipment.map((item) => {
+    const name = lineupCharNameOf(item.itemId);
+    const target = item.targets.map(lineupCharNameOf).join("、");
+    const pending = item.pending.map(lineupCharNameOf).join("、");
+    const lines = [`${name} · ${item.priority ? "优先" : "候选"}`, target ? `目标 ${target}` : "通用"];
+    let status = "待识别";
+    if (liveEquipmentMap.value) {
+      lines.push(`需要 ${item.needed} · 持有 ${item.owned}`);
+      if (item.carriers.length) lines.push(`已装备 ${item.carriers.map(lineupCharNameOf).join("、")}`);
+      if (item.used) lines.push(`已使用 ×${item.used} ${item.usedOn.map(lineupCharNameOf).join("、")}`.trim());
+      if (pending) lines.push(`未满足 ${pending}`);
+      if (item.missing) status = "缺少";
+      else if (item.pending.length && item.owned) {
+        status = item.carriers.length === item.owned ? "错装" : "待装";
+      } else if (item.used) status = "已用";
+      else status = target ? "已装" : "已持有";
+    }
+    if (item.stopped) lines.push("本局停追");
+    if (item.inShop && item.shop) lines.push(lineupShopTip(item.shop));
+    const done = Boolean(liveEquipmentMap.value && !item.missing && !item.pending.length);
+    return { ...item, name, target: pending || target, status, done, tip: lines.join("\n") };
+  });
+  return { rows, shopHitCount: rows.filter((item) => item.inShop).length };
 });
 
 /**
@@ -6664,6 +6715,46 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                       </i>
                     </button>
                   </span>
+                </div>
+              </div>
+
+              <div v-if="activeLineupEquipment.rows.length" class="lu-sec lu-equipment">
+                <span class="lu-sub-col">
+                  <span class="lu-sub">装备</span>
+                  <span v-if="activeLineupEquipment.shopHitCount" class="lu-shop-pill">
+                    店 {{ activeLineupEquipment.shopHitCount }}
+                  </span>
+                </span>
+                <div class="lu-ops">
+                  <button
+                    v-for="item in activeLineupEquipment.rows"
+                    :key="item.itemId"
+                    type="button"
+                    class="lu-op lu-item"
+                    :data-item-id="item.itemId"
+                    :class="{
+                      req: item.priority,
+                      owned: item.done,
+                      partial: item.owned && !item.done,
+                      'in-shop': item.inShop,
+                      stopped: item.stopped,
+                    }"
+                    :title="item.tip"
+                    :aria-label="`本局停追 ${item.name}`"
+                    :aria-pressed="item.stopped"
+                    @click.stop="item.stopped ? stoppedCharIds.delete(item.itemId) : stoppedCharIds.add(item.itemId)"
+                  >
+                    <HudIcon kind="item" :name="item.itemId" :size="18" />
+                    <span class="lu-op-name">{{ item.name }}</span>
+                    <span v-if="item.target" class="lu-op-name">→{{ item.target }}</span>
+                    <i v-if="item.priority" class="lu-tag req">优</i>
+                    <i v-if="item.inShop" class="lu-tag shop">店</i>
+                    <i v-if="item.stopped" class="lu-tag stopped">停</i>
+                    <i
+                      class="lu-tag lu-item-state"
+                      :class="{ done: item.done, ban: item.missing, part: item.owned && !item.done }"
+                    >{{ item.status }}</i>
+                  </button>
                 </div>
               </div>
 

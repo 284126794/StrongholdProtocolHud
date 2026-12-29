@@ -11,12 +11,20 @@
  */
 
 import type { ChessResolver } from "./chessIdentity";
-import type { LiveStatus, NetPlayer, RecChess, Records, RecShopBuy, RecShopRefresh } from "./liveRounds";
+import type { LiveStatus, NetPlayer, RecChess, RecItemUse, Records, RecShopBuy, RecShopRefresh } from "./liveRounds";
 
 /** 预设可选的基础优先级梯度（T0 最高，T3 最低；触发上限降档后实时梯度可继续下探 T4+） */
 export const LINEUP_TIERS = ["T0", "T1", "T2", "T3"] as const;
 export type LineupTier = (typeof LINEUP_TIERS)[number];
 export const LINEUP_POINTS_PER_TIER = 20;
+
+/** 通用或指定干员的装备需求。普通与金色版本共用 trapChesses.charId。 */
+export interface LineupEquipment {
+  /** 装备标识（`trap_*`），与干员共用商店和本局停追索引 */
+  itemId: string;
+  /** 未标优先时为候选 */
+  priority?: boolean;
+}
 
 /** 单个干员需求条目 */
 export interface LineupMember {
@@ -26,6 +34,8 @@ export interface LineupMember {
   required?: boolean;
   /** 是否推荐凑精锐（金卡） */
   elite?: boolean;
+  /** 指定给这名干员的装备 */
+  equipment?: LineupEquipment[];
 }
 
 /** 任选干员组（如「能天使 / 空弦 / 灰喉 任选 1 名」） */
@@ -109,6 +119,8 @@ export interface LineupPreset {
   memberGroups: LineupMemberGroup[];
   /** 道中抓卡：只追踪持有与商店出货，不参与阵容排除和成型计数 */
   transitMembers: LineupMember[];
+  /** 整套阵容的通用装备 */
+  equipment?: LineupEquipment[];
   /** 上限变化规则（触发时降档，不排除） */
   ceilingRules: LineupCeilingRule[];
   /** 多条上限规则同时触发时的合并方式：`"sum"` 叠加（缺省）或 `"max"` 取最高不叠加（ADR-0246 §4） */
@@ -244,6 +256,24 @@ function clampInt(raw: unknown, min: number, max: number, fallback: number): num
   return Math.min(max, Math.max(min, Math.round(raw)));
 }
 
+function byEquipmentPriority(a: LineupEquipment, b: LineupEquipment): number {
+  return Number(b.priority === true) - Number(a.priority === true);
+}
+
+/** 预设与各类成员共用同一份装备格式；同一项只保留一件，优先标记取并集。 */
+function normalizeLineupEquipment(raw: unknown): LineupEquipment[] {
+  if (!Array.isArray(raw)) return [];
+  const equipment = new Map<string, LineupEquipment>();
+  for (const item of raw) {
+    const itemId = typeof item?.itemId === "string" ? item.itemId.trim() : "";
+    if (!itemId.startsWith("trap_")) continue;
+    const entry: LineupEquipment = equipment.get(itemId) ?? { itemId };
+    if (item.priority === true) entry.priority = true;
+    equipment.set(itemId, entry);
+  }
+  return [...equipment.values()].sort(byEquipmentPriority);
+}
+
 export function normalizeLineupMembers(raw: unknown, allowRequired = true): LineupMember[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -257,6 +287,8 @@ export function normalizeLineupMembers(raw: unknown, allowRequired = true): Line
     const member: LineupMember = { charId };
     if (allowRequired && o.required === true) member.required = true;
     if (o.elite === true) member.elite = true;
+    const equipment = normalizeLineupEquipment(o.equipment);
+    if (equipment.length) member.equipment = equipment;
     out.push(member);
   }
   return out;
@@ -394,6 +426,7 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
   }
   const memberGroups = normalizeLineupMemberGroups(o.memberGroups);
   const transitMembers = normalizeLineupMembers(o.transitMembers, false);
+  const equipment = normalizeLineupEquipment(o.equipment);
   const ceilingRules = normalizeLineupCeilingRules(o.ceilingRules);
   const ceilingCombine: LineupCeilingCombine = o.ceilingCombine === "max" ? "max" : "sum";
   const bandIds = uniqueStrings(o.bandIds);
@@ -416,6 +449,7 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
     members,
     memberGroups,
     transitMembers,
+    ...(equipment.length ? { equipment } : {}),
     ceilingRules,
     ceilingCombine,
     bandIds,
@@ -871,6 +905,7 @@ const KNOWN_PRESET_KEYS = [
   "members",
   "memberGroups",
   "transitMembers",
+  "equipment",
   "ceilingRules",
   "bandIds",
   "notes",
@@ -959,7 +994,7 @@ export interface LineupOwnedInfo {
   bench: number;
 }
 
-/** 当前备战商店仍在架上的单名干员信息 */
+/** 当前备战商店仍在架上的同一种干员或装备 */
 export interface LineupShopOffer {
   charId: string;
   /** 商店货架上当前未买的张数 */
@@ -976,6 +1011,7 @@ export interface LineupShopTarget {
   price: number;
   count: number;
   kind: "required" | "normal" | "transit";
+  equipment?: boolean;
 }
 
 export type LineupMemberTrackStatus = "done" | "partial" | "missing";
@@ -1001,6 +1037,28 @@ export interface LineupGroupTrack {
   members: Record<string, LineupMemberTrack>;
 }
 
+/** 佩戴者与使用目标只记已识别的干员，每个实例记录一次。 */
+interface LineupEquipmentInfo {
+  owned: number;
+  used: number;
+  carriers: string[];
+  usedOn: string[];
+}
+
+export interface LineupEquipmentTrack extends LineupEquipmentInfo {
+  itemId: string;
+  priority: boolean;
+  targets: string[];
+  /** 尚未正确佩戴或使用的指定干员 */
+  pending: string[];
+  needed: number;
+  /** 当前还需要买入，已有足量待装装备时为 false */
+  missing: boolean;
+  stopped: boolean;
+  inShop: boolean;
+  shop: LineupShopOffer | null;
+}
+
 export interface LineupProgress {
   /** 是否已有实时对局布阵或商店数据（未进局 / 仅 Ban 选阶段时为 false） */
   active: boolean;
@@ -1010,6 +1068,8 @@ export interface LineupProgress {
   groups: LineupGroupTrack[];
   /** 道中抓卡追踪（key = charId） */
   transit: Record<string, LineupMemberTrack>;
+  /** 按装备合并通用和指定目标，不计入干员成型进度 */
+  equipment: LineupEquipmentTrack[];
   /** 已完成项总数（固定干员完成数 + 已凑齐任选组数） */
   doneCount: number;
   /** 总需求项数（未禁固定干员数 + 任选组数） */
@@ -1055,6 +1115,47 @@ export function buildLineupOwnedMap(
   return map;
 }
 
+/** 从本席当前布阵与本局消耗记录汇总装备。普通装备只看现有实例（ADR-0255）。 */
+export function buildLineupEquipmentMap(
+  chess: readonly RecChess[],
+  owner: number,
+  resolver: Pick<ChessResolver, "chessById">,
+  uses: readonly RecItemUse[] = [],
+): Map<string, LineupEquipmentInfo> {
+  const map = new Map<string, LineupEquipmentInfo>();
+  const seen = new Set<number>();
+  const operators = new Map<number, string>();
+  for (const c of chess) {
+    if (c.kind === 0 && c.inst > 0) operators.set(c.inst, c.id);
+  }
+
+  function record(id: string, inst: number | undefined, used: boolean, target?: string) {
+    if (inst && seen.has(inst)) return;
+    const entry = resolver.chessById(id, owner);
+    if (!entry.item || !entry.charId || (used && !entry.consume)) return;
+    if (inst) seen.add(inst);
+    const info: LineupEquipmentInfo = map.get(entry.charId) ?? { owned: 0, used: 0, carriers: [], usedOn: [] };
+    if (used) info.used += 1;
+    else info.owned += 1;
+    if (target && (used || !entry.consume)) {
+      const actor = resolver.chessById(target, owner);
+      if (actor.charId && !actor.item) (used ? info.usedOn : info.carriers).push(actor.charId);
+    }
+    map.set(entry.charId, info);
+  }
+
+  // 使用记录可能先于持仓更新。同一实例已经消耗就不再算作持有。
+  for (const u of uses) {
+    record(u.item, u.itemInst, true, u.target || operators.get(u.targetInst ?? 0));
+  }
+  for (const c of chess) {
+    if (c.kind !== 1 && c.kind !== 2) continue;
+    const carrier = c.carrier ?? 0;
+    record(c.id, c.inst, false, carrier > 0 ? operators.get(carrier) || c.carrierId : undefined);
+  }
+  return map;
+}
+
 type LineupCompetitor = LineupOwnedInfo & { index: number; name: string | null };
 
 /** 按本回合布阵统计同名干员的持有者，每名队友只占一行（ADR-0249 §3）。 */
@@ -1084,7 +1185,7 @@ export function buildLineupCompetitionMap(
 }
 
 /**
- * 从实时商店流水（`Records.shopRefreshes` / `shopBuys`）提取**当前备战商店仍在架上**的干员集合。
+ * 从实时商店流水（`Records.shopRefreshes` / `shopBuys`）提取**当前备战商店仍在架上**的干员和装备。
  * 仅在备战阶段（`state ∈ {2, 3, 103}`）且最新快照回合与当前回合一致时有效；
  * 自动扣除同一 `(round, seq)` 已被买走的槽位，避免已买货位或上回合旧店误亮。
  */
@@ -1119,7 +1220,7 @@ export function buildLiveShopCharMap(input: {
   for (const g of latest.goods) {
     if (boughtSlots.has(g.slot)) continue;
     const entry = resolver.chessByIdent(g.chess, owner);
-    if (!entry.charId || entry.item) continue;
+    if (!entry.charId) continue;
     const prev = out.get(entry.charId);
     if (!prev) {
       out.set(entry.charId, {
@@ -1151,6 +1252,8 @@ export function trackLineupProgress(
   preset: LineupPreset,
   input: {
     owned: ReadonlyMap<string, LineupOwnedInfo>;
+    /** 未读到当前回合持仓时不提示缺装。 */
+    equipment?: ReadonlyMap<string, LineupEquipmentInfo>;
     shop: ReadonlyMap<string, LineupShopOffer>;
     bannedCharIds?: ReadonlySet<string> | null;
     stoppedCharIds?: ReadonlySet<string>;
@@ -1181,20 +1284,30 @@ export function trackLineupProgress(
     };
   }
 
+  const needs = new Map<string, Pick<LineupEquipmentTrack, "itemId" | "priority" | "targets">>();
+  function addEquipment(items?: LineupEquipment[], target?: string) {
+    if (!items?.length || (target && bannedCharIds?.has(target))) return;
+    for (const { itemId, priority } of items) {
+      let need = needs.get(itemId);
+      if (!need) {
+        need = { itemId, priority: false, targets: [] };
+        needs.set(itemId, need);
+      }
+      if (priority) need.priority = true;
+      if (target && !need.targets.includes(target)) need.targets.push(target);
+    }
+  }
+
+  addEquipment(preset.equipment);
   for (const m of preset.members) {
     const track = trackMember(m);
     members[m.charId] = track;
+    addEquipment(m.equipment, m.charId);
     if (track.inShop) shopHitIds.add(m.charId);
     if (!bannedCharIds?.has(m.charId)) {
       totalCount += 1;
       if (track.status === "done") doneCount += 1;
     }
-  }
-
-  for (const m of preset.transitMembers) {
-    const track = trackMember(m, input.transitStopped);
-    transit[m.charId] = track;
-    if (track.inShop) transitShopHitCount += 1;
   }
 
   const groups: LineupGroupTrack[] = preset.memberGroups.map((g) => {
@@ -1210,7 +1323,9 @@ export function trackLineupProgress(
       if (track.status === "done") got += 1;
     }
     const done = active && got >= need;
-    for (const track of Object.values(gMap)) {
+    for (const m of g.members) {
+      const track = gMap[m.charId];
+      if (!done || track.owned) addEquipment(m.equipment, m.charId);
       // 组已凑齐后仅提醒已持有但待精锐的成员
       if (done && track.status !== "partial") track.inShop = false;
       if (track.inShop) shopHitIds.add(track.charId);
@@ -1222,11 +1337,37 @@ export function trackLineupProgress(
     return { need, got, ownedCount, done, members: gMap };
   });
 
+  for (const m of preset.transitMembers) {
+    const track = trackMember(m, input.transitStopped);
+    transit[m.charId] = track;
+    if (track.inShop) transitShopHitCount += 1;
+    if (!input.transitStopped) addEquipment(m.equipment, m.charId);
+  }
+
+  const inventory = active ? input.equipment : undefined;
+  const equipment = [...needs.values()].sort(byEquipmentPriority).map((need): LineupEquipmentTrack => {
+    const { itemId, targets } = need;
+    const stock = inventory?.get(itemId) ?? { owned: 0, used: 0, carriers: [], usedOn: [] };
+    const needed = Math.max(1, targets.length);
+    const pending = targets.filter((id) => !stock.carriers.includes(id) && !stock.usedOn.includes(id));
+    // 已持有的装备可以换人，消耗品则只能满足实际使用过的目标；通用需求与指定需求共用一件。
+    const applied = targets.length ? targets.filter((id) => stock.usedOn.includes(id)).length : stock.used;
+    const missing = inventory !== undefined && stock.owned + applied < needed;
+    const stopped = Boolean(input.stoppedCharIds?.has(itemId));
+    const offer = active ? shop.get(itemId) ?? null : null;
+    return {
+      ...need, ...stock, needed, pending, missing, stopped,
+      inShop: Boolean(offer && missing && !stopped),
+      shop: offer,
+    };
+  });
+
   return {
     active,
     members,
     groups,
     transit,
+    equipment,
     doneCount,
     totalCount,
     shopHitCount: shopHitIds.size,
@@ -1234,28 +1375,37 @@ export function trackLineupProgress(
   };
 }
 
-/** 沿用实况窗的在售判断，按必要、普通（含任选）、道中顺序保留每个干员的第一条有效需求。 */
+/** 沿用实况窗的在售判断。优先装备与必要干员同级，候选装备与普通干员同级。 */
 export function lineupShopTargets(
   preset: LineupPreset,
   progress: LineupProgress,
   charName: (charId: string) => string,
 ): LineupShopTarget[] {
   const targets = new Map<string, LineupShopTarget>();
-  function add(track: LineupMemberTrack, kind: LineupShopTarget["kind"]) {
-    if (!track.inShop || !track.shop || targets.has(track.charId)) return;
-    targets.set(track.charId, {
-      name: charName(track.charId),
+  function add(track: LineupMemberTrack | LineupEquipmentTrack, kind: LineupShopTarget["kind"]) {
+    const equipment = "itemId" in track;
+    const id = equipment ? track.itemId : track.charId;
+    if (!track.inShop || !track.shop || targets.has(id)) return;
+    targets.set(id, {
+      name: charName(id),
       price: track.shop.minPrice,
       count: track.shop.count,
       kind,
+      ...(equipment ? { equipment: true } : {}),
     });
   }
   for (const m of preset.members) {
     if (m.required) add(progress.members[m.charId], "required");
   }
+  for (const track of progress.equipment) {
+    if (track.priority) add(track, "required");
+  }
   for (const track of Object.values(progress.members)) add(track, "normal");
   for (const group of progress.groups) {
     for (const track of Object.values(group.members)) add(track, "normal");
+  }
+  for (const track of progress.equipment) {
+    if (!track.priority) add(track, "normal");
   }
   for (const track of Object.values(progress.transit)) add(track, "transit");
   return [...targets.values()];

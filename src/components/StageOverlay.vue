@@ -101,6 +101,7 @@ const svgBox = computed(() => `0 0 ${vw.value} ${vh.value}`);
     </svg>
     <div v-if="overlay.shop.length" class="shop-overlay">
       <span v-for="item in overlay.shop" :key="item.name" class="shop-target" :class="item.kind">
+        <small v-if="item.equipment" class="shop-item-label">装</small>
         <span>{{ item.name }}<small v-if="item.count > 1"> ×{{ item.count }}</small></span>
         <span class="shop-price">
           {{ item.price === 0 ? (item.count > 1 ? "含免费" : "免费") : `${item.price} 金${item.count > 1 ? "起" : ""}` }}
@@ -164,6 +165,12 @@ const svgBox = computed(() => `0 0 ${vw.value} ${vh.value}`);
 }
 .shop-target.transit {
   color: #62b5ff;
+}
+.shop-item-label {
+  padding: 0 0.18em;
+  border: 1px solid;
+  border-radius: 3px;
+  font-size: 0.75em;
 }
 .shop-price {
   font-size: 0.85em;
