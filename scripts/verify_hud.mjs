@@ -335,7 +335,7 @@ check(
       /fn live_width\(app: &tauri::AppHandle\) -> f64/.test(read("src-tauri", "src", "hud.rs")) &&
       /let want_w = live_width\(app\);/.test(read("src-tauri", "src", "hud.rs")) &&
       /let live_w_px = \(live_width\(app\) \* scale\)\.round\(\)/.test(read("src-tauri", "src", "hud.rs")) &&
-      /listen<\{ width: number \| null; cards: Record<string, \{ on\?: boolean; folded\?: boolean \}> \| null \}>\(\s*\n\s*"live-layout"/.test(
+      /listen<\{ width: number \| null; cards: Record<string, LiveCardPref> \| null \}>\(\s*"live-layout"/.test(
         read("src", "components", "HudApp.vue"),
       ),
   );
@@ -1218,12 +1218,12 @@ check(
   /fn close_hud\(app: tauri::AppHandle\) \{[\s\S]{0,200}?app\.exit\(0\)/.test(libSrc),
 );
 
-// ── 4c. 路线覆盖层（ADR-0071）──
+// ── 4c. 路线与商店共用覆盖层（ADR-0071、0254）──
 const overlayRs = read("src-tauri", "src", "overlay.rs");
 check(
-  "覆盖层：hud-overlay 窗 + 四条命令注册 + 点击穿透 + 按 Arknights 客户区摆位 + 1 s 跟随",
+  "覆盖层：hud-overlay 窗 + 路线与商店命令注册 + 点击穿透 + 按 Arknights 客户区摆位 + 1 s 跟随",
   /const OVERLAY_LABEL: &str = "hud-overlay"/.test(overlayRs) &&
-    ["show_route_overlay", "hide_route_overlay", "route_overlay_state", "route_overlay_rect"].every((c) =>
+    ["show_route_overlay", "hide_route_overlay", "route_overlay_state", "route_overlay_rect", "set_shop_overlay"].every((c) =>
       registered.includes(c),
     ) &&
     /set_ignore_cursor_events\(true\)/.test(overlayRs) &&
@@ -1234,8 +1234,10 @@ check(
 );
 const overlayVue = read("src", "components", "StageOverlay.vue");
 check(
-  "覆盖层消费端：只认底图像素 + 机位单应（归一化），自己不吃鼠标",
+  "覆盖层消费端：按底图像素与机位单应绘制路线，商店显示目标价格，自己不吃鼠标",
   /route-overlay/.test(overlayVue) &&
+    /setShopOverlay/.test(hudSrc) &&
+    /免费/.test(overlayVue) &&
     /pointer-events:\s*none/.test(overlayVue) &&
     /homography/.test(overlayVue) &&
     /innerWidth/.test(overlayVue) &&
@@ -7368,6 +7370,7 @@ check(
     exportLineupsJson,
     formatExclusionSummary,
     formatTriggeredCeiling,
+    lineupShopTargets,
     LINEUP_SHARE_PREFIX,
     mergeImportedLineups,
     normalizeLineupPresets,
@@ -7726,6 +7729,42 @@ check(
       transitOn.transitShopHitCount === 1 && transitOn.shopHitCount === 1 &&
       !resumed.groups[0].members.char_alt.stopped && resumed.groups[0].members.char_alt.inShop &&
       resumed.shopHitCount === 2 && resumed.transitShopHitCount === 2,
+  );
+
+  const charName = (id) => ({ char_judge: "斥罪", char_alt: "备选干员", char_lisa: "铃兰" })[id];
+  const hits = lineupShopTargets(targets, resumed, charName);
+  check(
+    "游戏内抓卡提醒（ADR-0254）：与实况窗共用需求，固定、任选、道中重复时按最高优先级显示一次",
+    hits.length === 2 &&
+      hits[0].name === "斥罪" && hits[0].kind === "required" && hits[0].price === 5 &&
+      hits[1].name === "备选干员" && hits[1].kind === "normal" && hits[1].price === 4 &&
+      lineupShopTargets(trackPreset, prog, charName).length === 1 &&
+      lineupShopTargets(targets, stopped, charName).length === 0 &&
+      lineupShopTargets(transitPreset, battle, charName).length === 0 &&
+      lineupShopTargets(transitPreset, banned, charName).map((t) => t.name).join() === "斥罪",
+    JSON.stringify(hits),
+  );
+  const newShop = {
+    refreshes: [
+      { round: 4, seq: 1, goods: [{ slot: 0, chess: 12, price: 5 }] },
+      { round: 4, seq: 2, goods: [
+        { slot: 0, chess: 15, price: 4 },
+        { slot: 1, chess: 13, price: 3 },
+        { slot: 2, chess: 15, price: 0 },
+      ] },
+    ],
+    currentRound: 4, state: 3, owner: 1, resolver: trackResolver,
+  };
+  const updated = trackLineupProgress(transitPreset, { ...prep, shop: buildLiveShopCharMap(newShop) });
+  const offers = lineupShopTargets(transitPreset, updated, charName);
+  check(
+    "游戏内抓卡提醒（ADR-0254）：刷新后只显示新货，多张合并保留免费最低价，跨回合清空",
+    offers.length === 2 &&
+      offers[0].kind === "transit" && offers[0].name === "备选干员" &&
+      offers[0].count === 2 && offers[0].price === 0 &&
+      offers[1].name === "铃兰" && offers[1].count === 1 && offers[1].price === 3 &&
+      buildLiveShopCharMap({ ...newShop, currentRound: 5 }).size === 0,
+    JSON.stringify(offers),
   );
 
   // 6) 同一自选位由两名队友分别解析，多张同名棋子只算一家。

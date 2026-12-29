@@ -148,7 +148,7 @@ const HUD_STATE_DUMMY: HudState = {
   trayOk: true,
 };
 
-const OVERLAY_DUMMY: RouteOverlayState = { visible: false, payload: null, rect: null };
+const OVERLAY_DUMMY: RouteOverlayState = { visible: false, payload: null, shop: [], rect: null };
 
 /** `api.*` 的 OBS 实现：只读命令返回直播快照，写 / 窗口命令空操作。 */
 export async function obsInvoke<T>(cmd: string, _args?: Record<string, unknown>): Promise<T> {
@@ -176,6 +176,7 @@ export async function obsInvoke<T>(cmd: string, _args?: Record<string, unknown>)
     case "hide_route_overlay":
     case "route_overlay_state":
       return OVERLAY_DUMMY as T;
+    case "set_shop_overlay":
     case "camera_position_type":
     case "camera_pose":
     case "camera_age":

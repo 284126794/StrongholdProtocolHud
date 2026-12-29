@@ -248,9 +248,22 @@ function emitLocal(event: string, payload: unknown): void {
 function ensureChannel(): BroadcastChannel | null {
   if (channel || typeof BroadcastChannel === "undefined") return channel;
   channel = new BroadcastChannel(CHANNEL_NAME);
+  if (previewLabel() === "hud") {
+    window.addEventListener("pagehide", () => broadcast("route-overlay", EMPTY_OVERLAY));
+  }
   channel.onmessage = (ev: MessageEvent<{ event?: string; payload?: unknown }>) => {
     const data = ev.data;
     if (!data?.event) return;
+    // 覆盖层只同步当前画面，不读写预览配置。晚开的覆盖页向实况页补取一次快照。
+    if (data.event === "route-overlay-request") {
+      if (previewLabel() === "hud") broadcast("route-overlay", previewOverlay);
+      return;
+    }
+    if (data.event === "route-overlay") {
+      previewOverlay = data.payload as RouteOverlayState;
+      emitLocal(data.event, previewOverlay);
+      return;
+    }
     const cfg = loadPreviewConfig();
     if (data.event === "lineups-updated") cfg.lineups = normalizeLineupPresets(data.payload);
     if (data.event === "lineup-score-mode") cfg.lineupScoreMode = data.payload === true;
@@ -580,7 +593,8 @@ const PREVIEW_OBS: ObsStatus = {
   url: "http://127.0.0.1:17310/",
 };
 
-const PREVIEW_OVERLAY: RouteOverlayState = { visible: false, payload: null, rect: null };
+const EMPTY_OVERLAY: RouteOverlayState = { visible: false, payload: null, shop: [], rect: null };
+let previewOverlay = EMPTY_OVERLAY;
 
 export async function previewInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const cfg = loadPreviewConfig();
@@ -662,10 +676,32 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
     case "history_list":
       return { dir: "", count: 0, items: [] } as T;
     case "route_overlay_state":
+      if (previewLabel() === "hud-overlay") ensureChannel()?.postMessage({ event: "route-overlay-request" });
+      return previewOverlay as T;
     case "show_route_overlay":
     case "hide_route_overlay":
-      return PREVIEW_OVERLAY as T;
+    case "set_shop_overlay": {
+      const width = Math.round(window.innerWidth * window.devicePixelRatio);
+      const height = Math.round(window.innerHeight * window.devicePixelRatio);
+      let { payload, shop } = previewOverlay;
+      let warning: string | null = null;
+      if (cmd === "set_shop_overlay") {
+        const items = args?.items as RouteOverlayState["shop"] | null;
+        const fullscreen = window.innerWidth === screen.width && window.innerHeight === screen.height;
+        if (items !== null && !fullscreen && (width !== 1920 || height !== 1080)) {
+          warning = `游戏内提醒暂停 · ${width}×${height}，需 1920×1080 或无边框全屏`;
+        }
+        shop = warning ? [] : items ?? [];
+      } else {
+        payload = cmd === "show_route_overlay" ? args?.payload as RouteOverlayState["payload"] : null;
+      }
+      const visible = !!payload || shop.length > 0;
+      previewOverlay = { visible, payload, shop, rect: visible ? { x: 0, y: 0, width, height } : null };
+      broadcast("route-overlay", previewOverlay);
+      return (cmd === "set_shop_overlay" ? warning : previewOverlay) as T;
+    }
     case "camera_position_type":
+      return 5 as T; // 演示 R4 正在备战商店
     case "camera_pose":
     case "camera_age":
     case "camera_projection_state":

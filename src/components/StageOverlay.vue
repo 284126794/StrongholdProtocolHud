@@ -1,26 +1,14 @@
 <script setup lang="ts">
 /**
- * 游戏画面上的路线覆盖层（`hud-overlay`，`docs/adr/0071`）。
- *
- * 用户 2026-12-03：「准备阶段，点击当回合的飞行怪卡片上的路线按钮，就直接在游戏画面上搞一个
- * 透明的覆盖层，用标定的数据将路线直接显示在游戏画面上」。
- *
- * 这一窗只画：坐标是**底图像素**（910×512 那套），经载荷里的**单应矩阵**（底图像素 → 归一化
- * 客户区）投到窗口上。所以它不需要知道标定、不需要知道游戏分辨率 —— 窗口本身就是游戏客户区，
- * 按视口比例铺即可。窗口是点击穿透的，DOM 这边再挂一层 `pointer-events: none` 兜底。
- *
- * 为什么是单应而不是「缩放 + 平移」：准备阶段的相机会为下方商店让位（拉远 / 上移），
- * 与 PRTS 那张实机图不是同一机位 —— 相似变换只能对上其中一块，投出来整体偏。单应 8 个自由度
- * 正好描述「同一块棋盘平面在不同机位下的成像」。
- *
- * ⚠️ 原来的「四点标定 / 微调」面板（ADR-0120）已删除（ADR-0124）：实机里太不稳，
- * 改成 HUD 里按截图键采图、离线定常量。这一窗现在**只画线，不吃鼠标**。
+ * 游戏画面覆盖层（ADR-0199、ADR-0254）。路线按棋盘投影，抓卡提醒置于视口顶部。
+ * 两者独立显示，整个窗口始终允许鼠标穿透。
  */
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { api, type RouteOverlayPayload } from "../api";
+import { listen, type UnlistenFn } from "../runtime";
+import { api, type RouteOverlayState } from "../api";
 
-const payload = ref<RouteOverlayPayload | null>(null);
+const overlay = ref<RouteOverlayState | null>(null);
+const payload = computed(() => overlay.value?.payload);
 /** 视口尺寸（CSS px）：窗口就是游戏客户区，归一化坐标乘它才是屏幕位置 */
 const vw = ref(1);
 const vh = ref(1);
@@ -34,12 +22,12 @@ function readViewport() {
 onMounted(async () => {
   readViewport();
   window.addEventListener("resize", readViewport);
-  unlisten = await listen<RouteOverlayPayload>("route-overlay", (e) => {
-    payload.value = e.payload;
+  unlisten = await listen<RouteOverlayState>("route-overlay", (e) => {
+    overlay.value = e.payload;
   });
-  // 建窗比事件晚一步时（或重载页面）靠快照补一次
+  // 只在尚未收到广播时用快照补首屏，避免旧请求把已经收起的提醒重新画出来。
   const snap = await api.routeOverlayState().catch(() => null);
-  if (snap?.payload) payload.value = snap.payload;
+  overlay.value ??= snap;
 });
 
 onUnmounted(() => {
@@ -48,7 +36,7 @@ onUnmounted(() => {
   unlisten = null;
 });
 
-/** 底图像素 → 窗口 CSS 像素（单应投影） */
+/** 棋盘格 → 窗口 CSS 像素（单应投影） */
 function project(x: number, y: number): [number, number] {
   const h = payload.value?.homography;
   if (!h || h.length !== 9) return [0, 0];
@@ -73,8 +61,8 @@ const svgBox = computed(() => `0 0 ${vw.value} ${vh.value}`);
 </script>
 
 <template>
-  <div v-if="payload && payload.homography.length === 9" class="ov">
-    <svg :viewBox="svgBox" preserveAspectRatio="none">
+  <div v-if="overlay?.visible" class="ov">
+    <svg v-if="payload && payload.homography.length === 9" :viewBox="svgBox" preserveAspectRatio="none">
       <!-- 先铺一层深色描边：实机图很亮（雪地 / 街道），细线在上面几乎看不见 -->
       <polyline
         v-for="(s, i) in payload.strokes"
@@ -111,11 +99,19 @@ const svgBox = computed(() => `0 0 ${vw.value} ${vh.value}`);
         :stroke-width="line"
       />
     </svg>
+    <div v-if="overlay.shop.length" class="shop-overlay">
+      <span v-for="item in overlay.shop" :key="item.name" class="shop-target" :class="item.kind">
+        <span>{{ item.name }}<small v-if="item.count > 1"> ×{{ item.count }}</small></span>
+        <span class="shop-price">
+          {{ item.price === 0 ? (item.count > 1 ? "含免费" : "免费") : `${item.price} 金${item.count > 1 ? "起" : ""}` }}
+        </span>
+      </span>
+    </div>
   </div>
 </template>
 
 <style scoped>
-/* 整窗透明：只在游戏画面上留几条线 */
+/* 整窗透明，仅显示路线和抓卡目标 */
 :global(html[data-window="hud-overlay"]),
 :global(html[data-window="hud-overlay"] body) {
   background: transparent;
@@ -132,5 +128,45 @@ const svgBox = computed(() => `0 0 ${vw.value} ${vh.value}`);
   width: 100%;
   height: 100%;
   overflow: visible;
+}
+
+.shop-overlay {
+  position: absolute;
+  inset: 2.4vh 0 auto;
+  width: max-content;
+  max-width: 94%;
+  margin: auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.45em 1.2em;
+  padding: 0.5em 0.85em;
+  background: rgba(13, 18, 26, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 8px;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);
+  font-size: clamp(14px, min(1vw, 1.9vh), 24px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+.shop-target {
+  display: inline-flex;
+  gap: 0.5em;
+  align-items: baseline;
+  white-space: nowrap;
+  color: #1be0b0;
+  padding-left: 0.45em;
+  border-left: 0.16em solid;
+}
+.shop-target.required {
+  color: #ffc345;
+}
+.shop-target.transit {
+  color: #62b5ff;
+}
+.shop-price {
+  font-size: 0.85em;
+  color: #f0f3f8;
 }
 </style>

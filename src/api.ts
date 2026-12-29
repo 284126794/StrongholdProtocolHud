@@ -1,10 +1,10 @@
 import { invoke } from "./runtime";
 import type { CameraProjectionState } from "./cameraProjection";
 import type { HudRun } from "./hudModel";
-import type { LineupPreset } from "./lineupModel";
+import type { LineupPreset, LineupShopTarget } from "./lineupModel";
 import type { LiveRounds, NetState } from "./liveRounds";
 import type { HistoryIndex, MatchFile } from "./matchHistory";
-import type { Config, HotkeySpec } from "./types";
+import type { Config, HotkeySpec, LiveCardPref } from "./types";
 import type { LiveAppearance } from "./liveAppearance";
 
 /**
@@ -195,7 +195,8 @@ export interface RouteOverlayPayload {
 export interface RouteOverlayState {
   visible: boolean;
   payload: RouteOverlayPayload | null;
-  /** 覆盖层窗口的物理像素矩形（找不到游戏窗口时退回主显示器） */
+  shop: LineupShopTarget[];
+  /** 覆盖层窗口的物理像素矩形 */
   rect: { x: number; y: number; width: number; height: number } | null;
 }
 
@@ -278,7 +279,7 @@ export const api = {
    * Rust 侧落盘后广播 `live-layout` 并**重摆实况窗**（宽度是窗口尺寸，不是 CSS），
    * 前端两个窗口都靠广播同步，所以这里不需要返回值。
    */
-  saveLiveLayout: (layout: { width: number | null; cards: Record<string, { on?: boolean; folded?: boolean }> | null }) =>
+  saveLiveLayout: (layout: { width: number | null; cards: Record<string, LiveCardPref> | null }) =>
     invoke<void>("save_live_layout", { layout }),
   /**
    * 实况窗外观（ADR-0236）：四级字号 / 文字透明度 + 卡片底色 / 不透明度 / 显示方式 / 密度。
@@ -307,12 +308,15 @@ export const api = {
   setHotkeys: (hotkeys: { toggle: HotkeySpec; shot: HotkeySpec }) =>
     invoke<void>("hud_set_hotkeys", { hotkeys }),
 
-  // ---- 游戏画面路线覆盖层（ADR-0071）----
+  // ---- 游戏画面覆盖层（ADR-0071、ADR-0254）----
   /** 把路线铺到游戏画面上（窗口按游戏客户区定位、点击穿透）；返回它盖住的那块矩形 */
   showRouteOverlay: (payload: RouteOverlayPayload) =>
     invoke<RouteOverlayState>("show_route_overlay", { payload }),
-  /** 收起覆盖层（不销毁窗口，下次 `show` 只是再摆一次） */
+  /** 只收起路线，保留抓卡提醒 */
   hideRouteOverlay: () => invoke<RouteOverlayState>("hide_route_overlay"),
+  /** null 收起抓卡提醒，空列表仍检查游戏窗口尺寸。有尺寸问题时返回提示。 */
+  setShopOverlay: (items: LineupShopTarget[] | null) =>
+    invoke<string | null>("set_shop_overlay", { items }),
   /** 覆盖层当前状态 / 最近一次的载荷（窗口自己挂载时补一次快照） */
   routeOverlayState: () => invoke<RouteOverlayState>("route_overlay_state"),
   /**

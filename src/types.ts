@@ -28,6 +28,8 @@ export interface LiveCardPref {
   on?: boolean;
   /** 默认折叠（缺省 false = 默认展开） */
   folded?: boolean;
+  /** 阵容推荐卡的游戏内抓卡提醒（缺省关闭） */
+  shopOverlay?: boolean;
 }
 
 /**

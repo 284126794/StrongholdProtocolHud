@@ -179,6 +179,8 @@ import {
   createEmptyLineupPreset,
   formatLineupChanges,
   isLineupBanReady,
+  LINEUP_SHOP_PREP_STATES,
+  lineupShopTargets,
   mergeImportedLineups,
   normalizeLineupPresets,
   recommendLineups,
@@ -187,6 +189,7 @@ import {
   type LineupMemberTrack,
   type LineupPreset,
   type LineupProgress,
+  type LineupShopTarget,
 } from "../lineupModel";
 import {
   durationOf,
@@ -197,7 +200,7 @@ import {
   type MatchFile,
   type MatchSummary,
 } from "../matchHistory";
-import type { GarrisonInfo, HotkeySpec, RichTextData } from "../types";
+import type { GarrisonInfo, HotkeySpec, LiveCardPref, RichTextData } from "../types";
 import { OBS_PORT_DEFAULT, OBS_PORT_MAX, OBS_PORT_MIN } from "../types";
 import type {
   AutochessBountiesFile,
@@ -1738,7 +1741,7 @@ onMounted(async () => {
     }),
     // 实况窗卡片布局（ADR-0143）：设置页在信息窗里改，实况窗靠这条广播跟上
     // （宽度走 Rust 的窗口重摆，这里只同步 `config` 副本 —— 显隐与默认折叠都读它）
-    await listen<{ width: number | null; cards: Record<string, { on?: boolean; folded?: boolean }> | null }>(
+    await listen<{ width: number | null; cards: Record<string, LiveCardPref> | null }>(
       "live-layout",
       (e) => {
         config.liveWidth = e.payload?.width ?? null;
@@ -2935,13 +2938,13 @@ const liveWidthSetting = computed(() => {
  */
 let liveLayoutPending: {
   width: number | null;
-  cards: Record<string, { on?: boolean; folded?: boolean }> | null;
+  cards: Record<string, LiveCardPref> | null;
 } | null = null;
 let liveLayoutSaving = false;
 let liveLayoutIdle: Promise<void> = Promise.resolve();
 function patchLiveLayout(patch: {
   width?: number;
-  cards?: Record<string, { on?: boolean; folded?: boolean }>;
+  cards?: Record<string, LiveCardPref>;
 }): Promise<void> {
   const width = patch.width ?? config.liveWidth ?? null;
   const cards = patch.cards ?? config.liveCards ?? null;
@@ -2997,6 +3000,15 @@ function toggleLiveCardFolded(id: LiveCardId): void {
   cards[id] = { ...(cards[id] ?? {}), folded: !folded };
   void patchLiveLayout({ cards });
 }
+
+const shopOverlayEnabled = computed({
+  get: () => config.liveCards?.lineup?.shopOverlay === true,
+  set(shopOverlay: boolean) {
+    const cards = { ...config.liveCards };
+    cards.lineup = { ...cards.lineup, shopOverlay };
+    void patchLiveLayout({ cards });
+  },
+});
 
 /**
  * **实况窗外观**（ADR-0236）：四级字体的字号 / 文字透明度 + 卡片底色 / 不透明度 /
@@ -5877,6 +5889,51 @@ const activeLineupProgress = computed<LineupProgress | null>(() => {
   });
 });
 
+// 实况窗是唯一写入方。游戏前台与实际客户区由桌面端在显示前复核。
+const shopOverlayWarning = ref<string | null>(null);
+if (IS_LIVE && !IS_OBS) {
+  const shopOverlayItems = computed<LineupShopTarget[] | null>(() => {
+    if (!shopOverlayEnabled.value || !liveCardOn("lineup") || !liveWanted.value || !winState.value?.visible) {
+      return null;
+    }
+    // 只用本局实际回合。机位未读到时沿用商店流水，明确切到手牌或其他视角就收起。
+    const snapshot = live.value;
+    const status = snapshot?.status;
+    const refreshes = snapshot?.records?.shopRefreshes;
+    const phase = phaseFromPosType(cameraPosType.value);
+    if (
+      snapshot?.phase !== "live" || !snapshot.running || snapshot.session?.endedAt || net.value?.endedAt ||
+      (snapshot.session?.seed && netScene.value?.stageSeed && snapshot.session.seed !== netScene.value.stageSeed) ||
+      !status || status.round <= 0 || !LINEUP_SHOP_PREP_STATES.has(status.state) ||
+      !refreshes?.length || refreshes[refreshes.length - 1].round !== status.round ||
+      bountyPicking.value || (phase !== undefined && phase !== "prep_shop_open") ||
+      !lineupBanReady.value || seasonMismatch.value
+    ) return [];
+    const preset = activeLineup.value?.preset;
+    const progress = activeLineupProgress.value;
+    return preset && progress ? lineupShopTargets(preset, progress, lineupCharNameOf) : [];
+  });
+
+  // 串行提交，只保留最新一帧，避免迟到的旧店或尺寸警告覆盖停追、关闭等操作。
+  let request = 0;
+  let updating = Promise.resolve();
+  function syncShopOverlay(items: LineupShopTarget[] | null) {
+    const current = ++request;
+    if (items === null) shopOverlayWarning.value = null;
+    updating = updating.then(async () => {
+      if (current !== request) return;
+      const warning = await api.setShopOverlay(items).catch(() => "游戏内抓卡提醒暂不可用");
+      if (current === request && items !== null) shopOverlayWarning.value = warning;
+    });
+  }
+  // 同一批货只在每秒复核尺寸时重发。停用后只清一次，不再订阅时钟。
+  watch(
+    [() => JSON.stringify(shopOverlayItems.value), () => shopOverlayItems.value && nowMs.value],
+    () => syncShopOverlay(shopOverlayItems.value),
+  );
+  onUnmounted(() => syncShopOverlay(null));
+}
+
 const activeLineupMemberRows = computed(() => {
   const preset = activeLineup.value?.preset;
   const progress = activeLineupProgress.value;
@@ -6354,6 +6411,9 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
             </span>
           </div>
 
+          <p v-if="shopOverlayWarning" class="lu-ceilings lu-ceil-line" role="status">
+            {{ shopOverlayWarning }}
+          </p>
           <div v-show="!shut('lineup')" class="lu-body">
             <p v-if="!savedLineups.length" class="hud-empty">还没有预设阵容</p>
             <p v-else-if="!lineupBanReady" class="hud-empty">本局禁用还没读到</p>
@@ -8626,6 +8686,14 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
               默认折叠
             </label>
           </div>
+          <label class="set-row">
+            <span class="set-k">游戏内抓卡提醒</span>
+            <span class="grow" />
+            <span class="set-tgl">
+              <input v-model="shopOverlayEnabled" type="checkbox" :disabled="!liveCardOn('lineup')" />
+              {{ liveCardOn('lineup') ? "开启" : "阵容推荐已隐藏" }}
+            </span>
+          </label>
         </div>
 
         <div class="set-group">

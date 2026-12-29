@@ -970,6 +970,14 @@ export interface LineupShopOffer {
   frozen: boolean;
 }
 
+/** 游戏画面上方的一名在售目标（ADR-0254）。 */
+export interface LineupShopTarget {
+  name: string;
+  price: number;
+  count: number;
+  kind: "required" | "normal" | "transit";
+}
+
 export type LineupMemberTrackStatus = "done" | "partial" | "missing";
 
 export interface LineupMemberTrack {
@@ -1224,4 +1232,31 @@ export function trackLineupProgress(
     shopHitCount: shopHitIds.size,
     transitShopHitCount,
   };
+}
+
+/** 沿用实况窗的在售判断，按必要、普通（含任选）、道中顺序保留每个干员的第一条有效需求。 */
+export function lineupShopTargets(
+  preset: LineupPreset,
+  progress: LineupProgress,
+  charName: (charId: string) => string,
+): LineupShopTarget[] {
+  const targets = new Map<string, LineupShopTarget>();
+  function add(track: LineupMemberTrack, kind: LineupShopTarget["kind"]) {
+    if (!track.inShop || !track.shop || targets.has(track.charId)) return;
+    targets.set(track.charId, {
+      name: charName(track.charId),
+      price: track.shop.minPrice,
+      count: track.shop.count,
+      kind,
+    });
+  }
+  for (const m of preset.members) {
+    if (m.required) add(progress.members[m.charId], "required");
+  }
+  for (const track of Object.values(progress.members)) add(track, "normal");
+  for (const group of progress.groups) {
+    for (const track of Object.values(group.members)) add(track, "normal");
+  }
+  for (const track of Object.values(progress.transit)) add(track, "transit");
+  return [...targets.values()];
 }

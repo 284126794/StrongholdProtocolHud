@@ -1062,9 +1062,10 @@ pub fn run() {
             hud::hud_hide_info,
             hud::hud_drag,
             hud::hud_drag_end,
-            // 游戏画面路线覆盖层（ADR-0071）
+            // 游戏画面路线与商店提醒（ADR-0071 / ADR-0254）
             overlay::show_route_overlay,
             overlay::hide_route_overlay,
+            overlay::set_shop_overlay,
             shot::overlay_shot,
             overlay::route_overlay_state,
             overlay::route_overlay_rect,

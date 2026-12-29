@@ -463,7 +463,7 @@ fn info_visible_now(app: &tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-fn live_visible_now(app: &tauri::AppHandle) -> bool {
+pub(crate) fn live_visible_now(app: &tauri::AppHandle) -> bool {
     win_of(app, HUD_LABEL)
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false)

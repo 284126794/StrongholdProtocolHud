@@ -150,6 +150,17 @@ try {
     }),
   );
   check("托盘图标建起来了（「最小化」回来的路，ADR-0099）", state?.trayOk === true);
+  const overlay = await evaluate(c, invoke("route_overlay_state"));
+  check(
+    "路线与抓卡提醒共用覆盖层快照（ADR-0254）",
+    Array.isArray(overlay?.shop) && overlay.visible === (!!overlay.payload || overlay.shop.length > 0),
+  );
+  if (state?.gameRunning === false) {
+    const warning = await evaluate(c, invoke("set_shop_overlay", { items: [] }));
+    check("开启提醒时提示游戏窗口未找到", warning?.includes("未找到游戏窗口"));
+    const off = await evaluate(c, invoke("set_shop_overlay", { items: null }));
+    check("关闭提醒时清除提示", off === null);
+  }
   // 拖动自绘（ADR-0100）：结束命令能调通；开始命令只认两个窗口 label
   const dragEnd = await evaluate(
     c,
