@@ -603,6 +603,7 @@ const EMPTY_OVERLAY: RouteOverlayState = { visible: false, payload: null, shop: 
 let previewOverlay = EMPTY_OVERLAY;
 
 export async function previewInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (cmd.startsWith("webdav_")) throw new Error("WebDAV 备份仅桌面版可用");
   const cfg = loadPreviewConfig();
   switch (cmd) {
     case "get_config":

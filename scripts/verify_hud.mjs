@@ -1211,6 +1211,28 @@ check(
 // 否则「界面上没入口、后端还留着一条」这种半拆状态能活很久。
 const configRs = read("src-tauri", "src", "config.rs");
 const typesSrc = read("src", "types.ts");
+{
+  const dav = read("src-tauri", "src", "webdav.rs");
+  const snapshot = read("src-tauri", "src", "config_backup.rs");
+  const fields = snapshot.match(/pub struct Settings \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  check(
+    "WebDAV 备份仅包含阵容与常用设置，凭据与共享配置分开（ADR-0263）",
+    [...fields.matchAll(/pub (\w+):/g)].map(m => m[1]).sort().join(",") ===
+      "chess_bonus,info_exit_confirm,lineup_score_mode,lineups,live_appearance,live_cards,live_width,record_output_total" &&
+      !/pub (?:webdav|password)/.test(configRs) &&
+      dav.includes("window.label() != hud::INFO_LABEL") &&
+      dav.includes('app.emit_to(hud::INFO_LABEL, "webdav-status"'),
+  );
+  check(
+    "WebDAV 仅在偏好写入后安排自动备份，确认恢复时三窗更新副本",
+    ["save_config", "save_chess_bonus", "save_live_layout", "save_live_appearance", "save_lineups", "save_lineup_score_mode"]
+      .every(cmd => libSrc.split("fn " + cmd + "(")[1]?.split("\n}")[0].includes("state.save_preferences(")) &&
+      !libSrc.split("fn save_hud_run(")[1]?.split("\n}")[0].includes("state.save_preferences(") &&
+      dav.includes('app.emit("webdav-restored", backup.settings)') &&
+      hudSrc.includes('"webdav-restored"') && hudSrc.includes("await api.webdavRestore(pending.backup)") &&
+      hudSrc.includes("确认恢复"),
+  );
+}
 check(
   "ADR-0091：布局 / 浮窗 / 宽度三档那套（命令 + 配置字段 + 前端 API）全线删除",
   ["set_hud_width", "save_hud_layout", "resize_hud_pane", "dock_hud_pane", "hud_layout_snapshot"].every(

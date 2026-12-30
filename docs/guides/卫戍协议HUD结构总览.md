@@ -194,7 +194,8 @@ memrounds::start(force)
 
 | 产物 | 位置 | 谁写 | 谁读 |
 |---|---|---|---|
-| `config.json` | `%APPDATA%\com.arknights.strongholdhud\` | `save_config` / `save_hud_run` / `save_stage_calibrations` / `save_chess_bonus` / `save_live_layout` / `save_lineups` / `save_lineup_score_mode` / 位置与尺寸落盘线程 | 所有窗口启动时 |
+| `config.json` | `%APPDATA%\com.arknights.strongholdhud\` | `save_config` / `save_hud_run` / `save_stage_calibrations` / `save_chess_bonus` / `save_live_layout` / `save_lineups` / `save_lineup_score_mode` / `webdav_restore` / 位置与尺寸落盘线程 | 所有窗口启动时 |
+| `webdav.dat` / `config.before-webdav.json` | 同上 | WebDAV 连接与开关 / 确认恢复前的本机配置副本 | 启动与备份操作 / 手动撤销恢复 |
 | `matches/match-<本地时间>-<seed>-<addr>.json.gz` | 同上 `/matches/` | `settlement::observe` 判定 + `write_match_plan`（结算第一拍，一局一次；ADR-0214 / 0234） | 对局历史（ADR-0065） |
 | `matches/saved-seeds.tsv` | 同上 | 落盘后追加 `seed<TAB>路径` | 下一局判「是否已落过盘」 |
 | `netsniff/scene.json` | 同上 `/netsniff/` | 采集端（收到 300/802 写，结束时删） | `snapshot()`、自动编排 |
@@ -336,6 +337,7 @@ lib.rs（setup / commands / events；`log_line` / `win_of` 在这里）
 | 网络 | `net_start` / `net_stop` / `net_state` | 阵容窗通过 `net_state` 读取现有状态，不重复启动采集 |
 | debug | `enemy_stats_start` / `enemy_stats_stop` / `dump_*` / `prep_bonds_probe` | 只在 DEV / 排查用 |
 | 通用 | `get_config` / `save_config` / `close_hud` / `is_elevated` … | 共用；`close_hud` = 退出进程 |
+| WebDAV | `webdav_status` / `webdav_connect` / `webdav_forget` / `webdav_auto` / `webdav_backup` / `webdav_preview` / `webdav_restore` | 仅信息窗。自动备份结果发给信息窗，恢复成功后通过 `webdav-restored` 同步三个窗口（ADR-0263） |
 
 各窗口都有自己的配置副本。Rust 处理 `save_config` 时保留由专用命令或窗口事件维护的本局状态、三窗位置、信息窗尺寸、卡片偏好、阵容预设与评分模式，避免旧副本覆盖新值。
 

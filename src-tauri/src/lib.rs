@@ -9,6 +9,7 @@
 //! 引擎（`memrounds` / `netsniff`）与窗口逻辑（`hud`）是从面板整块搬过来的，口径未改。
 
 mod config;
+mod config_backup;
 mod history;
 mod hud;
 mod instance;
@@ -22,6 +23,8 @@ mod settlement;
 mod shot;
 mod snapshot;
 mod tray;
+mod webdav;
+mod webdav_io;
 mod win;
 
 use std::path::PathBuf;
@@ -42,6 +45,18 @@ const LOG_KEEP: usize = 2;
 pub struct AppState {
     pub config: Mutex<Config>,
     pub config_path: PathBuf,
+    webdav: webdav::Service,
+}
+
+impl AppState {
+    /// 仅跨设备设置经过此入口。窗口移动、对局等本机写入不触发 WebDAV。
+    fn save_preferences(&self, config: &Config, changed: bool) -> Result<(), String> {
+        config.save(&self.config_path)?;
+        if changed {
+            self.webdav.changed();
+        }
+        Ok(())
+    }
 }
 
 fn win_of(app: &tauri::AppHandle, label: &str) -> Option<tauri::WebviewWindow> {
@@ -153,9 +168,10 @@ fn get_config(state: tauri::State<AppState>) -> Config {
 /// （各窗口都有一份内存副本，谁保存都不能把别人的状态抹掉）。
 #[tauri::command]
 fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), String> {
-    let path = state.config_path.clone();
     {
         let mut cur = state.config.lock().unwrap();
+        let changed = cur.info_exit_confirm != config.info_exit_confirm
+            || cur.record_output_total != config.record_output_total;
         let keep = (
             cur.pet_pos.clone(),
             cur.hud_pos.clone(),
@@ -193,7 +209,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         cur.live_appearance = keep_live_appearance;
         cur.lineups = keep_lineups;
         cur.lineup_score_mode = keep_lineup_score_mode;
-        cur.save(&path)?;
+        state.save_preferences(&cur, changed)?;
     }
     Ok(())
 }
@@ -239,10 +255,10 @@ fn save_chess_bonus(
     state: tauri::State<AppState>,
     bonus: serde_json::Value,
 ) -> Result<(), String> {
-    let path = state.config_path.clone();
     let mut cfg = state.config.lock().unwrap();
+    let changed = cfg.chess_bonus != bonus;
     cfg.chess_bonus = bonus.clone();
-    let saved = cfg.save(&path);
+    let saved = state.save_preferences(&cfg, changed);
     drop(cfg);
     let _ = app.emit("chess-bonus", bonus);
     saved
@@ -267,17 +283,19 @@ fn save_live_layout(
     state: tauri::State<AppState>,
     layout: serde_json::Value,
 ) -> Result<(), String> {
-    let path = state.config_path.clone();
     let mut cfg = state.config.lock().unwrap();
     let lineup_auto = cfg.lineup_auto_enabled();
+    let mut changed = false;
     if let Some(w) = layout.get("width") {
+        changed |= &cfg.live_width != w;
         cfg.live_width = w.clone();
     }
     if let Some(c) = layout.get("cards") {
+        changed |= &cfg.live_cards != c;
         cfg.live_cards = c.clone();
     }
     let lineup_auto_changed = cfg.lineup_auto_enabled() != lineup_auto;
-    let saved = cfg.save(&path);
+    let saved = state.save_preferences(&cfg, changed);
     drop(cfg);
     let _ = app.emit("live-layout", layout);
     hud::apply_live_width(&app);
@@ -295,10 +313,10 @@ fn save_live_appearance(
     state: tauri::State<AppState>,
     appearance: serde_json::Value,
 ) -> Result<(), String> {
-    let path = state.config_path.clone();
     let mut cfg = state.config.lock().unwrap();
+    let changed = cfg.live_appearance != appearance;
     cfg.live_appearance = appearance.clone();
-    let saved = cfg.save(&path);
+    let saved = state.save_preferences(&cfg, changed);
     drop(cfg);
     let _ = app.emit("live-appearance", appearance);
     saved
@@ -311,10 +329,10 @@ fn save_lineups(
     state: tauri::State<AppState>,
     lineups: serde_json::Value,
 ) -> Result<(), String> {
-    let path = state.config_path.clone();
     let mut cfg = state.config.lock().unwrap();
+    let changed = cfg.lineups != lineups;
     cfg.lineups = lineups.clone();
-    let saved = cfg.save(&path);
+    let saved = state.save_preferences(&cfg, changed);
     drop(cfg);
     let _ = app.emit("lineups-updated", lineups);
     saved
@@ -330,7 +348,7 @@ fn save_lineup_score_mode(
     let mut cfg = state.config.lock().unwrap();
     let previous = cfg.lineup_score_mode;
     cfg.lineup_score_mode = enabled;
-    if let Err(err) = cfg.save(&state.config_path) {
+    if let Err(err) = state.save_preferences(&cfg, previous != enabled) {
         cfg.lineup_score_mode = previous;
         return Err(err);
     }
@@ -978,6 +996,7 @@ pub fn run() {
 
             app.manage(AppState {
                 config: Mutex::new(config),
+                webdav: webdav::Service::new(app.handle().clone(), config_path.with_file_name("webdav.dat")),
                 config_path,
             });
             // OBS 浏览器源（ADR-0226）：只监听 127.0.0.1；默认关闭，启用才起监听
@@ -1020,6 +1039,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            webdav::webdav_status,
+            webdav::webdav_connect,
+            webdav::webdav_forget,
+            webdav::webdav_auto,
+            webdav::webdav_backup,
+            webdav::webdav_preview,
+            webdav::webdav_restore,
             // OBS 浏览器源（ADR-0226）：只读直播源的开关 / 端口
             obs::obs_status,
             obs::obs_set,

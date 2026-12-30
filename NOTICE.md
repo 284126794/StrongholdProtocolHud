@@ -76,5 +76,6 @@ UnityPy（MIT），都在上游仓 `arknights_actool` 里使用，不随本仓�
   防火墙入站放行规则。**这可能与游戏的用户协议相冲突，使用风险自担**；
 - 不承诺任何可用性：游戏更新会让内存偏移失效（届时由版本闸停止内存读取，见
   `docs/adr/0183`），导致看板只剩抓包那一半；
-- 本项目不收集任何遥测；所有数据（`config.json` / `app.log` / `matches\` / `diagnostics\`）
-  都只写在 `%APPDATA%\com.arknights.strongholdhud\`。
+- 本项目不收集遥测。默认数据保存在 `%APPDATA%\com.arknights.strongholdhud\`。
+  可选的 WebDAV 功能会访问用户指定的服务器。备份文件中包含阵容、运营笔记和常用设置，
+  服务器可读取文件内容。对局记录、日志、诊断包和登录凭据不包含在备份中。

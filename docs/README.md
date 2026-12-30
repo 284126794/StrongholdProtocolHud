@@ -243,6 +243,7 @@
 | [`adr/0260-bounty-shop-preview.md`](./adr/0260-bounty-shop-preview.md) | ADR-0260：第 3、9 回合选悬赏时预览商店 | 仅在第 3、9 回合的悬赏选择阶段，实况窗「悬赏」区显示当前商店全部可选货位。开启「游戏内抓卡提醒」时，游戏画面上方同步显示「商店预览」。进入正常备战后收起预览，恢复原来的阵容目标提醒。 |
 | [`adr/0261-lineup-folds-and-bonuses.md`](./adr/0261-lineup-folds-and-bonuses.md) | ADR-0261：阵容编辑按区折叠，分数制支持逐项加分 | 阵容编辑中的长选项区可独立收起。分数制下每条限制可选排除、扣分或加分，上限规则可选扣分或加分。梯度制保持原判定。 |
 | [`adr/0262-separate-lineup-hud.md`](./adr/0262-separate-lineup-hud.md) | ADR-0262：阵容与战斗使用两个独立 HUD | 新增可独立拖动的阵容窗 `hud-lineup`，同一窗口内切换阵容推荐与阵容编辑。战斗实况保留在 `hud`。信息窗 `hud-info` 保留图鉴、记录和设置，应用栏可分别开关两个 HUD。 |
+| [`adr/0263-webdav-config-backup.md`](./adr/0263-webdav-config-backup.md) | ADR-0263：通过 WebDAV 备份和恢复阵容及常用设置 | 信息窗设置提供手动备份、可选的自动备份和确认后恢复。默认不连接 WebDAV。手动和自动各保留一份，恢复前保留本地副本。 |
 
 
 ## guides —— 操作手册

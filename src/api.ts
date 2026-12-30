@@ -106,6 +106,25 @@ export interface ObsStatus {
   url: string;
 }
 
+/** WebDAV 连接只返回非敏感状态。本次启动内的备份时间为 Unix 毫秒。 */
+export interface WebdavStatus {
+  url: string;
+  username: string;
+  autoBackup: boolean;
+  lastBackup: number | null;
+  lastAutoBackup: number | null;
+  autoError: string | null;
+}
+
+export interface WebdavBackup {
+  format: string;
+  savedAt: number;
+  settings: Required<Pick<Config,
+    "lineups" | "lineupScoreMode" | "chessBonus" | "liveWidth" | "liveCards" |
+    "liveAppearance" | "recordOutputTotal" | "infoExitConfirm"
+  >>;
+}
+
 /** 窗口状态（Rust `hud::hud_state_of`，ADR-0262） */
 export interface HudState {
   /** 实况窗此刻真的可见（= 意图 && 游戏开着 && 前台是游戏或本 HUD） */
@@ -206,6 +225,14 @@ export interface RouteOverlayState {
 export const api = {
   getConfig: () => invoke<Config>("get_config"),
   saveConfig: (config: Config) => invoke<void>("save_config", { config }),
+  webdavStatus: () => invoke<WebdavStatus>("webdav_status"),
+  webdavConnect: (url: string, username: string, password: string) =>
+    invoke<WebdavStatus>("webdav_connect", { url, username, password }),
+  webdavAuto: (enabled: boolean) => invoke<WebdavStatus>("webdav_auto", { enabled }),
+  webdavForget: () => invoke<WebdavStatus>("webdav_forget"),
+  webdavBackup: () => invoke<WebdavStatus>("webdav_backup"),
+  webdavPreview: (automatic: boolean) => invoke<WebdavBackup>("webdav_preview", { automatic }),
+  webdavRestore: (backup: WebdavBackup) => invoke<void>("webdav_restore", { backup }),
   /** 把启动 / 渲染里程碑写进 app.log（带标签，诊断用；写不进去也无所谓） */
   logMark: (msg: string) => invoke<void>("log_mark", { msg }).catch(() => {}),
   /**

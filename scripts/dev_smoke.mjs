@@ -223,6 +223,18 @@ try {
   //    （信息窗的位置与尺寸由后端落盘、补丁命令都靠它）；旧的布局键必须已经不在了。
   const cfg = await evaluate(c, invoke("get_config"));
   check("get_config 能调通", !!cfg && typeof cfg === "object");
+  check("WebDAV 连接信息不进入共享配置", !Object.keys(cfg ?? {}).some(k => /webdav|password/i.test(k)));
+  const dav = await evaluate(c, `(async () => {
+    const t = window.__TAURI_INTERNALS__;
+    try {
+      const s = await t.invoke("webdav_status");
+      return t.metadata.currentWindow.label === "hud-info"
+        && typeof s.autoBackup === "boolean" && !("password" in s);
+    } catch (e) {
+      return t.metadata.currentWindow.label !== "hud-info" && String(e).includes("仅信息窗");
+    }
+  })()`);
+  check("WebDAV 状态仅信息窗可读，且不返回密码", dav === true);
   check(
     "配置里有 hudRun / hudLineupPos / hudInfoPos / hudInfoSize 四个键",
     cfg && "hudRun" in cfg && "hudLineupPos" in cfg && "hudInfoPos" in cfg && "hudInfoSize" in cfg,

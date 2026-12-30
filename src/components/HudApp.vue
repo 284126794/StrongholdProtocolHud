@@ -27,11 +27,12 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, currentWindowLabel, isObsRuntime, type UnlistenFn } from "../runtime";
+import { isPreviewRuntime } from "../browserPreview";
 import { api } from "../api";
 import { ACT3_STAGE_CALIBRATIONS } from "../stageCalibrations";
 import type { RouteOverlayMarker, RouteOverlayPayload, RouteOverlayStroke } from "../api";
 import type { PrepBondEntry, PrepBondProbe } from "../api";
-import type { HudState, ObsStatus } from "../api";
+import type { HudState, ObsStatus, WebdavBackup, WebdavStatus } from "../api";
 import { battleText, createOutputProjection, recSecs, type DmgTipData } from "../hudOutput";
 import { createChessResolver, type ChessResolver } from "../chessIdentity";
 import { dataApi } from "@kit/data";
@@ -1122,8 +1123,91 @@ function openSettings(): void {
 }
 /** 浮窗一关就停掉录制：否则下一次按键会被「录制中」吃进设置里 */
 watch(settingsOpen, (open) => {
-  if (!open) hotkeyCapturing.value = null;
+  if (open) {
+    if (!webdavStatus.value) void runWebdav("status");
+  } else {
+    hotkeyCapturing.value = null;
+    webdavPreview.value = null;
+  }
 });
+
+// WebDAV 的密码只从当前表单取一次。凭据和预览都不写入 config。
+const webdavBox = ref<HTMLDetailsElement | null>(null);
+const webdavPassword = ref<HTMLInputElement | null>(null);
+const webdavUrl = ref("");
+const webdavUsername = ref("");
+const webdavStatus = ref<WebdavStatus | null>(null);
+const webdavPreview = ref<{ automatic: boolean; backup: WebdavBackup } | null>(null);
+const webdavBusy = ref("");
+const webdavError = ref("");
+const webdavResult = ref("");
+const webdavActions = {
+  status: "正在读取连接…",
+  connect: "正在验证目录…",
+  forget: "正在清除本机连接…",
+  auto: "正在保存…",
+  backup: "正在上传…",
+  preview: "正在读取备份…",
+  restore: "正在恢复…",
+};
+
+async function runWebdav(action: keyof typeof webdavActions, automatic = false) {
+  if (webdavBusy.value) return;
+  webdavBusy.value = webdavActions[action];
+  webdavResult.value = "";
+  webdavError.value = "";
+  try {
+    switch (action) {
+      case "status":
+        webdavStatus.value = await api.webdavStatus();
+        break;
+      case "connect": {
+        const field = webdavPassword.value;
+        if (!field?.value) return;
+        const request = api.webdavConnect(webdavUrl.value.trim(), webdavUsername.value.trim(), field.value);
+        field.value = "";
+        webdavStatus.value = await request;
+        webdavUrl.value = webdavUsername.value = "";
+        webdavResult.value = "已验证并保存连接";
+        break;
+      }
+      case "forget":
+        webdavStatus.value = await api.webdavForget();
+        webdavResult.value = "本机连接已清除，远端备份保留";
+        break;
+      case "auto":
+        webdavStatus.value = await api.webdavAuto(automatic);
+        break;
+      case "backup":
+        await Promise.all([liveLayoutIdle, liveAppearanceIdle]);
+        webdavStatus.value = await api.webdavBackup();
+        webdavResult.value = "手动备份已更新";
+        break;
+      case "preview": {
+        const backup = await api.webdavPreview(automatic);
+        const presets = backup.settings.lineups;
+        if (presets !== null && (!Array.isArray(presets) || normalizeLineupPresets(presets).length !== presets.length)) {
+          throw new Error("备份中的阵容数据无效");
+        }
+        if (webdavBox.value?.open) webdavPreview.value = { automatic, backup };
+        break;
+      }
+      case "restore": {
+        const pending = webdavPreview.value;
+        if (!pending) return;
+        await Promise.all([liveLayoutIdle, liveAppearanceIdle]);
+        await api.webdavRestore(pending.backup);
+        webdavPreview.value = null;
+        webdavResult.value = "已恢复，本地已保留恢复前的配置";
+        break;
+      }
+    }
+  } catch (e) {
+    webdavError.value = errText(e);
+  } finally {
+    webdavBusy.value = "";
+  }
+}
 
 // ---- OBS 浏览器源（ADR-0226）：设置页开关 / 端口 / 地址 / 运行状态 ----
 const obsStatus = ref<ObsStatus | null>(null);
@@ -1773,6 +1857,19 @@ onMounted(async () => {
     }),
     await listen<boolean>("lineup-score-mode", (e) => {
       if (!IS_OBS) config.lineupScoreMode = e.payload;
+    }),
+    await listen<WebdavStatus>("webdav-status", (e) => {
+      if (IS_INFO) webdavStatus.value = e.payload;
+    }),
+    // 恢复由后端一次性落盘，各窗口只更新副本，避免再次触发自动备份。
+    await listen<WebdavBackup["settings"]>("webdav-restored", (e) => {
+      if (IS_OBS) return;
+      Object.assign(config, e.payload);
+      if (IS_LINEUP) {
+        lineupsPending = null;
+        cancelEditLineup();
+        lineupTransferOpen.value = false;
+      }
     }),
     // 全局热键（ADR-0144）：两条热键改完由 Rust 重登记；这里是「登记上了没有」与配置副本
     await listen<{ toggle: boolean; shot: boolean }>("hotkey-state", (e) => {
@@ -8672,6 +8769,97 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
           <b>设置</b>
           <button class="set-x" title="收起" @click="settingsOpen = false">✕</button>
         </header>
+        <details
+          ref="webdavBox"
+          class="set-dav"
+          @toggle="if (!webdavBox?.open) { webdavPreview = null; if (webdavPassword) webdavPassword.value = '' }"
+          @focusin="hotkeyCapturing = null"
+        >
+          <summary class="set-group-h">
+            WebDAV 备份
+            <span v-if="webdavStatus?.autoError" class="set-warn">自动备份失败</span>
+            <span v-else-if="webdavStatus?.url">{{ webdavStatus.autoBackup ? "自动备份已开" : "仅手动备份" }}</span>
+            <span v-else-if="webdavStatus">未连接</span>
+          </summary>
+          <fieldset :disabled="!!webdavBusy">
+            <template v-if="webdavPreview">
+              <div class="set-row">
+                <span class="set-k">{{ webdavPreview.automatic ? "自动" : "手动" }}备份</span>
+                <span class="grow" />
+                <time>{{ new Date(webdavPreview.backup.savedAt).toLocaleString("zh-CN") }}</time>
+              </div>
+              <div class="set-row">
+                <span class="set-k">阵容 {{ savedLineups.length }} → {{ webdavPreview.backup.settings.lineups?.length ?? 0 }} 套</span>
+                <span class="grow" />
+                <span>{{ webdavPreview.backup.settings.lineupScoreMode ? "分数制" : "梯度制" }}</span>
+              </div>
+              <p class="set-note">
+                恢复将覆盖已保存的阵容和常用设置，未保存的阵容草稿会被清除。原配置保留一份本地副本。
+              </p>
+              <div class="set-row">
+                <button class="set-copy" @click="webdavPreview = null; webdavError = ''">取消</button>
+                <span class="grow" />
+                <button class="set-seg-btn on" @click="runWebdav('restore')">确认恢复</button>
+              </div>
+            </template>
+            <template v-else-if="webdavStatus?.url">
+              <div class="set-row">
+                <span class="set-url" :title="webdavStatus.url">{{ webdavStatus.url }}</span>
+              </div>
+              <div class="set-row">
+                <span class="set-url" :title="webdavStatus.username">{{ webdavStatus.username }}</span>
+                <button class="set-copy" @click="runWebdav('forget')">忘记本机连接</button>
+              </div>
+              <label class="set-row">
+                <span class="set-k">自动备份</span>
+                <span class="grow" />
+                <span class="set-tgl">
+                  <input
+                    type="checkbox"
+                    :checked="webdavStatus.autoBackup"
+                    @click.prevent="runWebdav('auto', !webdavStatus.autoBackup)"
+                  />
+                  停止修改 5 秒后
+                </span>
+              </label>
+              <p class="set-note">阵容和常用设置 · 手动与自动各保留最新一份</p>
+              <div class="set-row set-dav-actions">
+                <button class="set-seg-btn on" @click="runWebdav('backup')">立即备份</button>
+                <button class="set-copy" @click="runWebdav('preview')">恢复手动备份</button>
+                <button class="set-copy" @click="runWebdav('preview', true)">恢复自动备份</button>
+              </div>
+              <p v-if="webdavStatus.lastBackup" class="set-note">
+                本次手动备份 · {{ new Date(webdavStatus.lastBackup).toLocaleString("zh-CN") }}
+              </p>
+              <p v-if="webdavStatus.lastAutoBackup" class="set-note">
+                本次自动备份 · {{ new Date(webdavStatus.lastAutoBackup).toLocaleString("zh-CN") }}
+              </p>
+              <p v-if="webdavStatus.autoError" class="set-warn">自动备份失败 · {{ webdavStatus.autoError }}</p>
+            </template>
+            <form v-else-if="webdavStatus" autocomplete="off" @submit.prevent="runWebdav('connect')">
+              <label class="set-row">
+                <span class="set-k">已有目录</span>
+                <input v-model="webdavUrl" class="set-num" type="url" required spellcheck="false" placeholder="https://dav.example.com/hud/" />
+              </label>
+              <label class="set-row">
+                <span class="set-k">用户名</span>
+                <input v-model="webdavUsername" class="set-num" required spellcheck="false" />
+              </label>
+              <label class="set-row">
+                <span class="set-k">应用密码</span>
+                <input ref="webdavPassword" class="set-num" type="password" required />
+              </label>
+              <p class="set-note">密码仅保存在本机，服务器可读取备份中的阵容和常用设置。</p>
+              <button class="set-seg-btn on" type="submit">验证并保存</button>
+            </form>
+            <div v-else-if="!webdavBusy && !isPreviewRuntime()" class="set-row">
+              <button class="set-copy" @click="runWebdav('status')">重新读取</button>
+              <button class="set-copy" @click="runWebdav('forget')">忘记本机连接</button>
+            </div>
+          </fieldset>
+          <p v-if="webdavError" role="alert" class="set-warn">{{ webdavError }}</p>
+          <p v-else-if="webdavBusy || webdavResult" role="status" class="set-note">{{ webdavBusy || webdavResult }}</p>
+        </details>
         <div class="set-group">
           <div class="set-group-head">
             <p class="set-group-h">实况窗外观</p>
@@ -12542,6 +12730,47 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 }
 .set-group-head .set-group-h {
   margin: 0;
+}
+.set-dav {
+  flex: none;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.set-dav summary {
+  cursor: pointer;
+  color: var(--ia-text-2);
+}
+.set-dav summary span {
+  float: right;
+  letter-spacing: normal;
+}
+.set-dav fieldset {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+.set-dav form .set-k {
+  width: 48px;
+}
+.set-dav .set-num {
+  flex: 1;
+  min-width: 0;
+}
+.set-dav p {
+  margin: 4px 0 6px;
+  line-height: 1.5;
+}
+.set-dav .set-note {
+  color: var(--ia-text-3);
+}
+.set-dav-actions {
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.set-dav button:disabled {
+  cursor: default;
+  opacity: 0.55;
 }
 .set-row {
   display: flex;
