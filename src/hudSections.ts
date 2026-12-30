@@ -1,11 +1,12 @@
 /**
  * HUD 的「块」台账与它们归哪个窗口（纯内核：不碰 DOM / Tauri / 配置读写）。
  *
- * 口径（`docs/adr/0091`）：七个组件浮窗与「停靠 / 浮动」布局整套下线，HUD 只剩两个记录板家族窗口：
+ * 窗口分工见 ADR-0262。
  *
  * | 窗口 label | 角色 | 装什么 |
  * |---|---|---|
- * | `hud` | 实况窗（固定 336 宽、高度跟内容、**默认点击穿透**） | `status` / `bonds` / `bounty` |
+ * | `hud` | 战斗实况（高度跟内容） | `status` / `bonds` / `bounty` / `output` |
+ * | `hud-lineup` | 阵容窗（推荐与编辑切换） | `lineup` / `lineups` |
  * | `hud-info` | 信息窗（普通置顶窗、用户自由缩放、不穿透） | `enemies` / `chess` / `records` / `debug` |
  *
  * 这份台账是**唯一一份**：`HudApp.vue` 按它决定每个窗口画哪几块，`verify_hud.mjs` 按它验分组。
@@ -26,8 +27,8 @@ export type HudComponentId =
   | "lineups"
   | "debug";
 
-/** 记录板家族的两个窗口（`hud-overlay` 不在这套里：它只画线，挂 `StageOverlay.vue`） */
-export type HudWindowGroup = "live" | "info";
+/** 记录板家族的三个窗口，覆盖层单独挂 StageOverlay.vue。 */
+export type HudWindowGroup = "live" | "lineup" | "info";
 
 export interface HudSectionSpec {
   id: HudComponentId;
@@ -44,8 +45,9 @@ export const HUD_LIVE_LABEL = "hud";
 
 /** 信息窗的 label（同上，`hud.rs::INFO_LABEL`） */
 export const HUD_INFO_LABEL = "hud-info";
+export const HUD_LINEUP_LABEL = "hud-lineup";
 
-/** 按窗口里的**渲染顺序**排：实况窗三块在上，信息窗四块在下 */
+/** 按模板中的渲染顺序排 */
 export const HUD_SECTIONS: readonly HudSectionSpec[] = [
   {
     id: "status",
@@ -63,7 +65,7 @@ export const HUD_SECTIONS: readonly HudSectionSpec[] = [
     id: "lineup",
     title: "阵容推荐",
     hint: "按本局禁用筛选预设阵容并展示干员需求与运营思路",
-    group: "live",
+    group: "lineup",
   },
   {
     id: "bounty",
@@ -99,7 +101,7 @@ export const HUD_SECTIONS: readonly HudSectionSpec[] = [
     id: "lineups",
     title: "阵容编辑",
     hint: "自定义预设阵容、禁用条件、优先级梯度与运营思路",
-    group: "info",
+    group: "lineup",
   },
   {
     id: "debug",
@@ -109,11 +111,9 @@ export const HUD_SECTIONS: readonly HudSectionSpec[] = [
   },
 ];
 
-/**
- * 窗口 label → 分组。**只认 `hud` 是实况窗**：其余（`hud-info`、以及浏览器预览里
- * 认不出的 label）都按信息窗画 —— 信息窗是不穿透的那一面，认错时至少还能操作。
- */
+/** 窗口 label → 分组。未知预览窗口仍按信息窗画。 */
 export function groupOfLabel(label: string): HudWindowGroup {
+  if (label === HUD_LINEUP_LABEL) return "lineup";
   return label === HUD_LIVE_LABEL ? "live" : "info";
 }
 
@@ -153,7 +153,6 @@ export interface LiveCardSpec {
 export const LIVE_CARDS: readonly LiveCardSpec[] = [
   { id: "boss", title: "本局首领" },
   { id: "bonds", title: "盟约" },
-  { id: "lineup", title: "阵容推荐" },
   { id: "rounds", title: "出现回合" },
   { id: "mobs", title: "本回合出怪" },
   { id: "output", title: "输出" },

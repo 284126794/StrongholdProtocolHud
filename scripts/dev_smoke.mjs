@@ -118,13 +118,15 @@ try {
     notes.push(`note 热键被别的程序占着：Ctrl+Alt+H=${self?.hotkeyToggle}（关掉占用的程序后 HUD 会在 2 s 内自己抢回来）`);
   }
 
-  // 2) 窗口：实况窗 + 信息窗（ADR-0091），各自显隐（ADR-0099）
+  // 2) 窗口：战斗窗 + 阵容窗 + 信息窗（ADR-0262）
   const state = await evaluate(c, invoke("hud_state"));
   check(
-    "hud_state 能调通（两窗可见性 / 实况窗意图 / 游戏运行·前台·本 HUD / 热键 / 托盘）",
+    "hud_state 能调通（三窗可见性 / 阵容编辑 / 实况窗意图 / 游戏运行·前台·本 HUD / 热键 / 托盘）",
     !!state &&
       typeof state.visible === "boolean" &&
       typeof state.infoVisible === "boolean" &&
+      typeof state.lineupVisible === "boolean" &&
+      typeof state.lineupEditing === "boolean" &&
       typeof state.liveWanted === "boolean" &&
       typeof state.gameRunning === "boolean" &&
       typeof state.gameForeground === "boolean" &&
@@ -171,7 +173,7 @@ try {
     c,
     `window.__TAURI_INTERNALS__.invoke('hud_drag', { label: 'nope' }).then(() => 'ok').catch(() => 'ERR')`,
   );
-  check("hud_drag 只认 hud / hud-info 两个 label", badDrag === "ERR", String(badDrag));
+  check("hud_drag 拒绝 hud / hud-info / hud-lineup 以外的 label", badDrag === "ERR", String(badDrag));
   check(
     "点击穿透那套已删（ADR-0094）：状态里没有 clickThrough / hotkeyLock，命令也没了",
     state?.clickThrough === undefined && state?.hotkeyLock === undefined,
@@ -217,13 +219,13 @@ try {
     notes.push("note 还没有对局记录，history_get 跳过（打完一局再跑一次）");
   }
 
-  // 4) 配置：HUD 自己的 config 必须带 hudRun / hudInfoPos / hudInfoSize 三个键
+  // 4) 配置：各窗位置与对局状态
   //    （信息窗的位置与尺寸由后端落盘、补丁命令都靠它）；旧的布局键必须已经不在了。
   const cfg = await evaluate(c, invoke("get_config"));
   check("get_config 能调通", !!cfg && typeof cfg === "object");
   check(
-    "配置里有 hudRun / hudInfoPos / hudInfoSize 三个键",
-    cfg && "hudRun" in cfg && "hudInfoPos" in cfg && "hudInfoSize" in cfg,
+    "配置里有 hudRun / hudLineupPos / hudInfoPos / hudInfoSize 四个键",
+    cfg && "hudRun" in cfg && "hudLineupPos" in cfg && "hudInfoPos" in cfg && "hudInfoSize" in cfg,
   );
   check(
     "ADR-0091：hudLayout / hudPanePos / hudWidth 不再进配置",

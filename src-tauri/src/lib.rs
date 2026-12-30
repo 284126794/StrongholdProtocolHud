@@ -3,7 +3,7 @@
 //! 这里只做四件事：
 //!   ① 配置（`config.rs`，HUD 自己的 `%APPDATA%\com.arknights.strongholdhud\config.json`）；
 //!   ② 命令表（前端 `src/api.ts` 声明的那 39 条，一条不多）；
-//!   ③ 启动编排：抓包 → 自动开扫 → 两个窗口 → 热键 → 显示记录板（ADR-0091）；
+//!   ③ 启动编排：抓包 → 自动开扫 → 窗口 → 热键 → 显示记录板（ADR-0091、ADR-0262）；
 //!   ④ 诊断日志（`app.log`，与面板同一套口径）。
 //!
 //! 引擎（`memrounds` / `netsniff`）与窗口逻辑（`hud`）是从面板整块搬过来的，口径未改。
@@ -150,7 +150,7 @@ fn get_config(state: tauri::State<AppState>) -> Config {
 }
 
 /// 整份保存。位置 / 尺寸 / 这一局的记录由后端或补丁命令维护，这里一律保留服务端现值
-/// （两个记录板家族窗口 + 覆盖层各有一份内存副本，谁保存都不能把别人的状态抹掉）。
+/// （各窗口都有一份内存副本，谁保存都不能把别人的状态抹掉）。
 #[tauri::command]
 fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), String> {
     let path = state.config_path.clone();
@@ -167,6 +167,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
             cur.live_width.clone(),
             cur.live_cards.clone(),
             cur.hotkeys.clone(),
+            cur.hud_lineup_pos.clone(),
         );
         // OBS 浏览器源（ADR-0226）也由服务端拥有：整份配置写入不能把开关 / 端口改回旧值
         let keep_obs = (cur.obs_enabled, cur.obs_port);
@@ -186,6 +187,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         cur.live_width = keep.7;
         cur.live_cards = keep.8;
         cur.hotkeys = keep.9;
+        cur.hud_lineup_pos = keep.10;
         cur.obs_enabled = keep_obs.0;
         cur.obs_port = keep_obs.1;
         cur.live_appearance = keep_live_appearance;
@@ -196,7 +198,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
     Ok(())
 }
 
-/// 本局记录板：只写 `hud_run` 一个字段，写完广播整份（两个窗口都要跟着）。
+/// 本局记录板：只写 `hud_run` 一个字段，写完广播整份给各窗口。
 #[tauri::command]
 fn save_hud_run(
     app: tauri::AppHandle,
@@ -258,7 +260,7 @@ fn player_chess_tiers() -> Result<std::collections::BTreeMap<String, i32>, Strin
 /// 实况窗卡片布局（ADR-0143）：`{ width, cards }` 一次写两个字段，落盘 + 广播 + **重摆窗口**。
 ///
 /// 宽度不是 CSS 而是窗口尺寸（卡片随窗口铺满），所以写完必须让 `hud.rs` 按新宽度重新
-/// 摆一次；两个窗口都靠 `live-layout` 同步一份配置副本。
+/// 摆一次；各窗口靠 `live-layout` 同步配置副本。
 #[tauri::command]
 fn save_live_layout(
     app: tauri::AppHandle,
@@ -267,21 +269,26 @@ fn save_live_layout(
 ) -> Result<(), String> {
     let path = state.config_path.clone();
     let mut cfg = state.config.lock().unwrap();
+    let lineup_auto = cfg.lineup_auto_enabled();
     if let Some(w) = layout.get("width") {
         cfg.live_width = w.clone();
     }
     if let Some(c) = layout.get("cards") {
         cfg.live_cards = c.clone();
     }
+    let lineup_auto_changed = cfg.lineup_auto_enabled() != lineup_auto;
     let saved = cfg.save(&path);
     drop(cfg);
     let _ = app.emit("live-layout", layout);
     hud::apply_live_width(&app);
+    if lineup_auto_changed {
+        hud::apply_lineup_auto(&app, true);
+    }
     saved
 }
 
 /// 实况窗外观（ADR-0236）：四级字号 / 文字透明度 + 卡片底色 / 不透明度 / 显示方式 /
-/// 密度。落盘 + 广播 `live-appearance`，两个窗口各自的 config 副本一起跟上；不改窗口尺寸。
+/// 密度。落盘 + 广播 `live-appearance`，各窗口的配置副本一起跟上；不改窗口尺寸。
 #[tauri::command]
 fn save_live_appearance(
     app: tauri::AppHandle,
@@ -297,7 +304,7 @@ fn save_live_appearance(
     saved
 }
 
-/// 预设阵容列表（ADR-0244）：落盘 + 广播 `lineups-updated`，信息窗编辑后实况窗实时同步。
+/// 预设阵容列表（ADR-0244）：落盘 + 广播 `lineups-updated`，各窗口实时同步。
 #[tauri::command]
 fn save_lineups(
     app: tauri::AppHandle,
@@ -313,7 +320,7 @@ fn save_lineups(
     saved
 }
 
-/// 两个窗口都能切换模式，按写入顺序广播，避免旧模式晚到覆盖新选择。
+/// 评分模式按写入顺序广播，避免旧模式晚到覆盖新选择。
 #[tauri::command]
 fn save_lineup_score_mode(
     app: tauri::AppHandle,
@@ -938,14 +945,10 @@ pub fn run() {
     inject_devtools_port(&mut context);
     let app = tauri::Builder::default()
         .on_window_event(|window, event| {
-            // 拖动 / 缩放停手后防抖落盘：实况窗记位置，信息窗记位置与尺寸（ADR-0091 §5）
+            // 实况和阵容推荐分别记位置，信息窗另记尺寸（ADR-0091 §5、ADR-0262）。
             match event {
                 tauri::WindowEvent::Moved(pos) => {
-                    if window.label() == hud::HUD_LABEL {
-                        hud::note_moved(window.app_handle(), pos.x, pos.y);
-                    } else if window.label() == hud::INFO_LABEL {
-                        hud::note_info_moved(window.app_handle(), pos.x, pos.y);
-                    }
+                    hud::note_moved(window.app_handle(), window.label(), pos.x, pos.y);
                 }
                 tauri::WindowEvent::Resized(size) => {
                     if window.label() == hud::INFO_LABEL {
@@ -998,7 +1001,7 @@ pub fn run() {
             // 实况窗「游戏不在前台自动隐藏」：前台轮询（ADR-0099）。先起它再 open_hud，
             // 否则启动那一瞬间还读不到「游戏在不在前台」，实况窗会晚一拍才出现。
             hud::start_foreground_watch(app.handle().clone());
-            // 托盘：两个窗口都能藏，它是藏起来之后唯一的可见锚点（ADR-0099）
+            // 托盘：窗口都藏起来之后仍能从这里打开信息窗（ADR-0099）
             tray::setup(app.handle());
             // 游戏画面上的路线覆盖层（ADR-0071）：建窗就藏好，跟随游戏窗口几何
             overlay::setup(app.handle());
@@ -1057,8 +1060,9 @@ pub fn run() {
             hud::open_hud,
             hud::resize_hud,
             hud::hud_state,
-            // 两窗各自的显示 / 隐藏（ADR-0099）：`hud` 开关 = 实况窗意图，另一个 = 最小化到托盘
+            // 三窗各自的显示 / 隐藏（ADR-0099、ADR-0262）
             hud::hud_set_live,
+            hud::hud_set_lineup,
             hud::hud_hide_info,
             hud::hud_drag,
             hud::hud_drag_end,

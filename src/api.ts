@@ -106,12 +106,15 @@ export interface ObsStatus {
   url: string;
 }
 
-/** 两个窗口的状态（Rust `hud::hud_state_of`，ADR-0099） */
+/** 窗口状态（Rust `hud::hud_state_of`，ADR-0262） */
 export interface HudState {
   /** 实况窗此刻真的可见（= 意图 && 游戏开着 && 前台是游戏或本 HUD） */
   visible: boolean;
   /** 信息窗可见吗 */
   infoVisible: boolean;
+  /** 阵容窗可见性与编辑视图独立于战斗实况 */
+  lineupVisible: boolean;
+  lineupEditing: boolean;
   /** 实况窗的「用户意图」（应用栏 `hud` 开关 / 托盘勾选） */
   liveWanted: boolean;
   /** 游戏进程还开着吗 */
@@ -234,12 +237,12 @@ export const api = {
   cameraProjectionState: () =>
     invoke<CameraProjectionState | null>("camera_projection_state").catch(() => null),
 
-  // ---- 两个记录板家族窗口 ----
+  // ---- 记录板家族窗口 ----
   /** 收起 HUD（新 app 里 = 退出进程，见 `close_hud`） */
   closeHud: () => invoke<void>("close_hud"),
-  /** 实况窗是内容尺寸：宽固定 336，高度由前端量出 `.hud` 后交给窗口（Rust 只夹取） */
+  /** 战斗实况和阵容推荐各自上报内容高度 */
   resizeHud: (height: number) => invoke<void>("resize_hud", { height }),
-  /** 窗口状态（两窗可见性 / 实况窗意图 / 游戏前台 / 热键 / 托盘，ADR-0099） */
+  /** 窗口状态（各窗可见性 / 实况窗意图 / 游戏前台 / 热键 / 托盘，ADR-0262） */
   hudState: () => invoke<HudState>("hud_state"),
   /**
    * 「hud」那枚开关：设实况窗的**用户意图**。
@@ -248,6 +251,8 @@ export const api = {
    * 意图为开、游戏不在前台时窗口仍然藏着，等游戏回到前台自己出来。
    */
   setLive: (visible: boolean) => invoke<HudState>("hud_set_live", { visible }),
+  setLineup: (visible: boolean, editing: boolean) =>
+    invoke<HudState>("hud_set_lineup", { visible, editing }),
   /** 「最小化到托盘」：藏信息窗；回来走托盘左键或 `Ctrl+Alt+H` */
   hideInfo: () => invoke<HudState>("hud_hide_info"),
   /**
@@ -256,7 +261,7 @@ export const api = {
    * 不走 `data-tauri-drag-region`：那套原生移动要窗口拿到激活，而游戏全屏时前台被它钉住 ——
    * 点我们的窗口会激活失败，原生拖动中途被打断（ADR-0100）。
    */
-  dragWindow: (label: "hud" | "hud-info") => invoke<void>("hud_drag", { label }),
+  dragWindow: (label: "hud" | "hud-info" | "hud-lineup") => invoke<void>("hud_drag", { label }),
   /** 拖动结束（`pointerup` / `pointercancel` / 丢指针捕获） */
   dragEnd: () => invoke<void>("hud_drag_end"),
 

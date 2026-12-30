@@ -139,6 +139,8 @@ const NET_DUMMY: NetState = {
 const HUD_STATE_DUMMY: HudState = {
   visible: true,
   infoVisible: false,
+  lineupVisible: false,
+  lineupEditing: false,
   liveWanted: true,
   gameRunning: true,
   gameForeground: true,

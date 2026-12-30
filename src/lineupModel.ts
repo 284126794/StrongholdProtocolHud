@@ -4,7 +4,7 @@
  * 职责：
  *   1. 定义并归一化落盘在 `config.lineups` 中的预设阵容结构（`LineupPreset`）；
  *   2. 从网络旁路 `NetScene`（`bannedUnits` + `ChessResolver`）提取本席被禁干员集合；
- *   3. 按本局限制和上限规则执行排除、降档或扣分，按所选模式排序。
+ *   3. 按本局限制和上限规则执行排除、降档或加扣分，按所选模式排序。
  *
  * 纯内核纪律：不碰 DOM、不碰 Tauri、不读写配置，只做纯数据变换；
  * `scripts/verify_hud.mjs` 直接 import 本模块喂 fixture 验证行为。
@@ -40,7 +40,7 @@ export interface LineupMember {
 
 /** 任选干员组（如「能天使 / 空弦 / 灰喉 任选 1 名」） */
 export interface LineupMemberGroup {
-  /** 分数制下必要组不足时的扣分，未设则排除 */
+  /** 分数制下必要组不足时的调整，正扣负加，未设则排除 */
   penalty?: number;
   /** 至少需要几名未被禁（1..members.length） */
   need: number;
@@ -52,7 +52,7 @@ export interface LineupMemberGroup {
 
 /** 盟约任选条件组（如「突袭 / 灵巧 至少 1 个可用」） */
 export interface LineupBondGroup {
-  /** 分数制下组内盟约不足时的扣分，未设则排除 */
+  /** 分数制下组内盟约不足时的调整，正扣负加，未设则排除 */
   penalty?: number;
   /** 至少需要几个盟约未被禁（1..bondIds.length） */
   need: number;
@@ -63,7 +63,7 @@ export interface LineupBondGroup {
 /** 单条上限降档规则内的条件匹配方式：any = 或（任一被禁即降一次），all = 且（全部被禁才降） */
 export type LineupCeilingMatch = "any" | "all";
 
-/** 多条上限规则同时触发时，sum 叠加，max 取当前模式下最高的单条降档或扣分。 */
+/** 多条上限规则同时触发时，sum 叠加，max 取最大降档或绝对值最大的单条调整，同值取首条。 */
 export type LineupCeilingCombine = "sum" | "max";
 
 /**
@@ -85,13 +85,13 @@ export interface LineupCeilingRule {
   match?: LineupCeilingMatch;
   /** 触发时下调的梯度档数（1..4，缺省 1） */
   drop: number;
-  /** 分数制下触发时的扣分，未设则按降档数换算 */
+  /** 分数制下触发时的调整，正扣负加，未设则按降档数换算 */
   penalty?: number;
   /** 可选变阵提示（触发降档时展示，如「无谢拉格转纯叙拉古」） */
   note?: string;
 }
 
-/** 一套保存的预设阵容。以下排除条件在分数制下可逐项改为扣分（ADR-0251）。 */
+/** 一套保存的预设阵容。以下排除条件在分数制下可逐项改为扣分或加分（ADR-0251、0261）。 */
 export interface LineupPreset {
   id: string;
   name: string;
@@ -99,7 +99,7 @@ export interface LineupPreset {
   tier: LineupTier;
   /** 分数制的手填基础分，未设时随梯度换算 */
   score?: number;
-  /** 分数制下单项限制改扣的分数，键为「字段名:条目 id」，未设时仍排除 */
+  /** 分数制下单项限制的调整，正扣负加，键为「字段名:条目 id」，未设时仍排除 */
   penalties?: Record<string, number>;
   /** 必需可用盟约（任一被禁即排除） */
   requiredBonds: string[];
@@ -159,7 +159,7 @@ export interface TriggeredCeiling {
   penalty: number;
 }
 
-/** 限制命中原因，排除和扣分共用相同的显示口径。 */
+/** 限制命中原因，排除和加扣分共用相同的显示口径。 */
 interface LineupConflicts {
   /** 被禁用的必需盟约 id */
   blockedBonds: string[];
@@ -179,7 +179,7 @@ interface LineupConflicts {
   blockedMemberGroups: number[];
 }
 
-/** 一套预设在当前禁用上下文下的评估结果，排除项不包含已改为扣分的限制。 */
+/** 一套预设在当前禁用上下文下的评估结果，排除项不包含已改为加扣分的限制。 */
 export interface EvaluatedLineup extends LineupConflicts {
   preset: LineupPreset;
   /** 在玩家预设列表中的原始顺序（同梯度、同分内按它保序） */
@@ -198,7 +198,7 @@ export interface EvaluatedLineup extends LineupConflicts {
   effectiveTier: string;
   /** 已触发的上限变化规则 */
   triggeredCeilings: TriggeredCeiling[];
-  /** 逐项扣分的限制，不参与上限规则的合并 */
+  /** 逐项计分的限制，不参与上限规则的合并 */
   triggeredPenalties: { penalty: number; cause: Partial<LineupConflicts> }[];
   baseScore: number;
   ceilingPenalty: number;
@@ -226,9 +226,9 @@ export function tierScoreOf(tier: LineupTier): number {
   return 100 - tierRankOf(tier) * LINEUP_POINTS_PER_TIER;
 }
 
-/** 基础分与各项扣分均可显式填 0，未填时不生成覆盖值。 */
+/** 分数可显式填 0，仅基础分另有非负限制。 */
 function isLineupScore(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  return typeof value === "number" && Number.isSafeInteger(value);
 }
 
 /** 整数序 → 梯度显示文本（0 → `T0`，4 → `T4`） */
@@ -409,7 +409,7 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
   const avoidEnemyTypes = uniqueStrings(o.avoidEnemyTypes);
   const bondGroups = normalizeLineupBondGroups(o.bondGroups);
   const members = normalizeLineupMembers(o.members);
-  // 仅保留仍是限制项的扣分。任选组的分数跟随组对象，删组或重排不串位。
+  // 仅保留仍是限制项的分数。任选组的分数跟随组对象，删组或重排不串位。
   const penalties: Record<string, number> = {};
   if (o.penalties && typeof o.penalties === "object") {
     const configured = o.penalties as Record<string, unknown>;
@@ -438,7 +438,7 @@ export function normalizeLineupPreset(raw: unknown, fallbackId = "lineup_1"): Li
     id,
     name: name || "未命名阵容",
     tier,
-    ...(isLineupScore(o.score) ? { score: o.score } : {}),
+    ...(isLineupScore(o.score) && o.score >= 0 ? { score: o.score } : {}),
     ...(Object.keys(penalties).length ? { penalties } : {}),
     requiredBonds,
     requireBannedBonds,
@@ -538,7 +538,7 @@ export function evaluateLineup(
 
   const triggeredPenalties: EvaluatedLineup["triggeredPenalties"] = [];
   const penalties = preset.penalties;
-  // 仅对已命中的限制判定一次，避免同一项既扣分又排除。
+  // 仅对已命中的限制判定一次，避免同一项既计分又排除。
   function excludes(penalty: number | undefined, cause: Partial<LineupConflicts>): boolean {
     if (!ctx.scoreMode || penalty === undefined) return true;
     triggeredPenalties.push({ penalty, cause });
@@ -653,7 +653,7 @@ export function evaluateLineup(
         });
         if (preset.ceilingCombine === "max") {
           totalDrop = Math.max(totalDrop, drop);
-          ceilingPenalty = Math.max(ceilingPenalty, penalty);
+          if (Math.abs(penalty) > Math.abs(ceilingPenalty)) ceilingPenalty = penalty;
         } else {
           totalDrop += drop;
           ceilingPenalty += penalty;
@@ -734,11 +734,12 @@ export function formatExclusionSummary(
   return ev.excluded ? formatConflicts(ev, ev.preset, look) : "";
 }
 
-/** 同一种命中原因可导致排除或扣分，两处使用相同的名称和任选组门槛。 */
+/** 同一种命中原因可导致排除或加扣分，两处使用相同的名称和任选组门槛。 */
 function formatConflicts(
   ev: Partial<LineupConflicts>,
   preset: LineupPreset,
   look: LineupNameLookup,
+  bonus = false,
 ): string {
   const parts: string[] = [];
   if (ev.blockedBonds?.length) {
@@ -751,11 +752,11 @@ function formatConflicts(
     parts.push(`未禁干员 ${ev.unbannedRequiredBanChars.map((id) => look.charName(id) || id).join("、")}`);
   }
   if (ev.blockedBossId) {
-    parts.push(`忌首领 ${look.bossName?.(ev.blockedBossId) || ev.blockedBossId}`);
+    parts.push(`${bonus ? "遇" : "忌"}首领 ${look.bossName?.(ev.blockedBossId) || ev.blockedBossId}`);
   }
   if (ev.blockedEnemyTypes?.length) {
     parts.push(
-      `忌特训 ${ev.blockedEnemyTypes.map((t) => look.enemyTypeName?.(t) || t).join("、")}`,
+      `${bonus ? "遇" : "忌"}特训 ${ev.blockedEnemyTypes.map((t) => look.enemyTypeName?.(t) || t).join("、")}`,
     );
   }
   if (ev.blockedBondGroups?.length) {
@@ -780,9 +781,12 @@ function formatConflicts(
   return parts.join(" · ");
 }
 
-/**
- * 生成单条触发的上限降档摘要（如 `缺 谢拉格（-1档） · 无谢拉格转纯叙拉古` / `同遇 飞行+反伤（-2档）`）。
- */
+/** 预设和实况明细均按实际得分变化显示，负扣分显示为加分。 */
+export function formatLineupPenalty(penalty: number): string {
+  return `${penalty < 0 ? "+" : ""}${-penalty}分`;
+}
+
+/** 生成单条触发的上限变化摘要。 */
 export function formatTriggeredCeiling(
   tc: TriggeredCeiling,
   look: LineupNameLookup,
@@ -806,12 +810,12 @@ export function formatTriggeredCeiling(
     const allMulti = isAll && encountered.length > 1;
     segs.push(`${allMulti ? "同遇" : "遇"} ${encountered.join(allMulti ? "+" : "、")}`);
   }
-  const change = scoreMode ? `${-tc.penalty}分` : `-${tc.drop}档`;
+  const change = scoreMode ? formatLineupPenalty(tc.penalty) : `-${tc.drop}档`;
   const head = segs.length ? `${segs.join(" · ")}（${change}）` : change;
   return tc.rule.note ? `${head} · ${tc.rule.note}` : head;
 }
 
-/** 阵容列表和实况窗展示同一份本局降档或扣分明细。 */
+/** 阵容列表和实况窗展示同一份本局降档或加扣分明细。 */
 export function formatLineupChanges(
   ev: EvaluatedLineup,
   look: LineupNameLookup,
@@ -819,15 +823,15 @@ export function formatLineupChanges(
 ): string[] {
   if (ev.excluded) return [];
   const lines = ev.triggeredPenalties.map(
-    (t) => `${formatConflicts(t.cause, ev.preset, look)}（${-t.penalty}分）`,
+    (t) => `${formatConflicts(t.cause, ev.preset, look, t.penalty < 0)}（${formatLineupPenalty(t.penalty)}）`,
   );
   for (const tc of ev.triggeredCeilings) lines.push(formatTriggeredCeiling(tc, look, scoreMode));
   const highestOnly = ev.triggeredCeilings.length > 1 && ev.preset.ceilingCombine === "max";
   if (highestOnly) {
-    lines.push(scoreMode ? `上限不叠加 · 计 ${-ev.ceilingPenalty}分` : `不叠加 · 共 -${ev.totalDrop}档`);
+    lines.push(scoreMode ? `上限不叠加 · 计 ${formatLineupPenalty(ev.ceilingPenalty)}` : `不叠加 · 共 -${ev.totalDrop}档`);
   }
   if (scoreMode && lines.length > 1 && (!highestOnly || ev.triggeredPenalties.length)) {
-    lines.push(`合计 ${-ev.totalPenalty}分`);
+    lines.push(`合计 ${formatLineupPenalty(ev.totalPenalty)}`);
   }
   return lines;
 }

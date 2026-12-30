@@ -13,6 +13,8 @@ pub struct Config {
     // 前端保存配置不会覆盖它。形状与 `pet_pos` 完全一样（只有 x/y），直接复用 `PetPos`。
     // 2026-12-05（ADR-0091）起 `hud_pos` 是**实况窗**（`hud`，游戏状态 / 盟约 / 悬赏）的位置。
     pub hud_pos: Option<PetPos>,
+    // 阵容推荐与编辑共用一个窗口，位置独立于实况窗（ADR-0262）。
+    pub hud_lineup_pos: Option<PetPos>,
     // 信息窗（`hud-info`：敌人图鉴 / 棋子图鉴 / 对局记录 / 内存转储）的位置与尺寸。
     // 它是普通可缩放窗口（ADR-0091 §5），尺寸由用户拖边框决定，两条都由后端防抖落盘；
     // 旧配置里残留的 `hudLayout` / `hudPanePos` / `hudWidth` 反序列化时被静默忽略。
@@ -108,6 +110,7 @@ impl Default for Config {
             always_on_top: true,
             pet_pos: None,
             hud_pos: None,
+            hud_lineup_pos: None,
             hud_info_pos: None,
             hud_info_size: None,
             is_topic_id: Value::Null,
@@ -132,6 +135,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 阵容窗沿用原卡片显示偏好，只有明确关闭才停用自动展示（ADR-0262）。
+    pub fn lineup_auto_enabled(&self) -> bool {
+        self.live_cards["lineup"]["on"] != false
+    }
+
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
@@ -152,6 +160,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn lineup_position_and_auto_display_are_independent_of_live() {
+        assert!(Config::default().lineup_auto_enabled());
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "hudPos": {"x": 1500, "y": 24},
+            "hudLineupPos": {"x": 40, "y": 80},
+            "liveCards": {"lineup": {"shopOverlay": true}}
+        })).unwrap();
+        assert!(cfg.lineup_auto_enabled());
+        cfg.live_cards["lineup"]["on"] = false.into();
+        assert!(!cfg.lineup_auto_enabled());
+        let json = serde_json::to_value(cfg).unwrap();
+        assert_eq!(json["hudPos"]["x"], 1500);
+        assert_eq!(json["hudLineupPos"]["x"], 40);
+    }
 
     /// 退出确认缺省为真；旧配置 / 空对象不因缺这一格落成「直接退出」（ADR-0235）。
     #[test]

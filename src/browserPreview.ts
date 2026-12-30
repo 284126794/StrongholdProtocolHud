@@ -10,8 +10,8 @@ import type { ChessesFile } from "@kit/dataTypes";
  * 纯浏览器预览（没有 Tauri internals 且非 OBS 浏览器源时）。
  *
  * 解决两件事：
- *   1. 在 Linux 或无 Tauri 壳子的开发环境下，直接 `pnpm dev` 打开 `?window=hud-info` 与
- *      `?window=hud` 即可完整交互「阵容编辑 / 阵容推荐 / 图鉴」等全部界面；
+ *   1. 在 Linux 或无 Tauri 壳子的开发环境下，直接 `pnpm dev` 打开 `?window=hud-info`、
+ *      `?window=hud-lineup` 与 `?window=hud` 预览信息窗、阵容窗与战斗窗；
  *   2. 通过 `localStorage` + `BroadcastChannel` 持久化与跨标签页实时同步预设阵容和实况外观，
  *      在 Windows 桌面 Tauri（有 `__TAURI_INTERNALS__`）与 OBS 浏览器源（`__SPH_OBS__`）中完全不介入。
  */
@@ -177,6 +177,7 @@ function defaultConfig(): Config {
     alwaysOnTop: true,
     hudRun: { ...DEMO_RUN, enemyTypes: [...DEMO_RUN.enemyTypes], bannedBonds: [...DEMO_RUN.bannedBonds] },
     hudPos: null,
+    hudLineupPos: null,
     hudInfoPos: null,
     hudInfoSize: null,
     liveWidth: 320,
@@ -248,15 +249,18 @@ function emitLocal(event: string, payload: unknown): void {
 function ensureChannel(): BroadcastChannel | null {
   if (channel || typeof BroadcastChannel === "undefined") return channel;
   channel = new BroadcastChannel(CHANNEL_NAME);
-  if (previewLabel() === "hud") {
-    window.addEventListener("pagehide", () => broadcast("route-overlay", EMPTY_OVERLAY));
+  if (previewLabel() === "hud" || previewLabel() === "hud-lineup") {
+    window.addEventListener("pagehide", () => {
+      void previewInvoke(previewLabel() === "hud" ? "hide_route_overlay" : "set_shop_overlay");
+    });
   }
   channel.onmessage = (ev: MessageEvent<{ event?: string; payload?: unknown }>) => {
     const data = ev.data;
     if (!data?.event) return;
-    // 覆盖层只同步当前画面，不读写预览配置。晚开的覆盖页向实况页补取一次快照。
+    if (data.event === "hud-state") Object.assign(PREVIEW_HUD_STATE, data.payload);
+    // 覆盖层只同步当前画面，不读写预览配置。晚开的覆盖页向阵容页或实况页补取快照。
     if (data.event === "route-overlay-request") {
-      if (previewLabel() === "hud") broadcast("route-overlay", previewOverlay);
+      if (previewLabel() === "hud-lineup" || previewLabel() === "hud") broadcast("route-overlay", previewOverlay);
       return;
     }
     if (data.event === "route-overlay") {
@@ -541,6 +545,8 @@ async function demoLiveRounds(): Promise<LiveRounds> {
 const PREVIEW_HUD_STATE: HudState = {
   visible: true,
   infoVisible: true,
+  lineupVisible: true,
+  lineupEditing: false,
   liveWanted: true,
   gameRunning: true,
   gameForeground: true,
@@ -656,10 +662,18 @@ export async function previewInvoke<T>(cmd: string, args?: Record<string, unknow
     }
     case "hotkey_state":
       return { toggle: true, shot: true } as T;
-    case "hud_state":
+    case "hud_set_lineup":
+      PREVIEW_HUD_STATE.lineupVisible = args?.visible === true;
+      PREVIEW_HUD_STATE.lineupEditing = args?.editing === true;
+      broadcast("hud-state", { ...PREVIEW_HUD_STATE });
+      return { ...PREVIEW_HUD_STATE } as T;
     case "hud_set_live":
+      PREVIEW_HUD_STATE.liveWanted = PREVIEW_HUD_STATE.visible = args?.visible === true;
+      broadcast("hud-state", { ...PREVIEW_HUD_STATE });
+      return { ...PREVIEW_HUD_STATE } as T;
+    case "hud_state":
     case "hud_hide_info":
-      return PREVIEW_HUD_STATE as T;
+      return { ...PREVIEW_HUD_STATE } as T;
     case "rounds_state":
     case "rounds_start":
     case "rounds_stop":

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 /**
- * 卫戍协议 HUD：**两个合并窗的看板**（`docs/adr/0091`，取代 0039 的浮窗那一套）。
+ * 卫戍协议 HUD（ADR-0262）。
  *
- * 同一个组件按窗口 label 分成两组画（台账在 `src/hudSections.ts`）：
+ * 同一个组件按窗口 label 分组画（台账在 `src/hudSections.ts`）：
+ *   · **阵容窗** `hud-lineup` —— 阵容推荐 / 阵容编辑；
  *   · **实况窗** `hud` —— 游戏状态（难度 / 回合 / 阶段 / 倒计时 + 计数行 + 本回合出怪）、
  *     盟约（可用 / 禁用两档）、悬赏（本回合额外怪 + 6 张候选）。固定 320 宽、高度跟内容、
  *     **整窗透明**（ADR-0094 起不再点击穿透：块头、两档切换、卡片都能点）；
@@ -1064,7 +1065,8 @@ const rootEl = ref<HTMLElement | null>(null);
 const unlisteners: UnlistenFn[] = [];
 
 /**
- * 这个 webview 是哪一组（`docs/adr/0091`）：
+ * 这个 webview 是哪一组（ADR-0262）：
+ * - `hud-lineup` → `lineup`：推荐时按内容定高，编辑时使用可缩放面板；
  * - `hud` → `live`：实况窗（游戏状态 / 盟约 / 悬赏），固定 360 宽、高度跟内容；
  * - `hud-info` → `info`：信息窗（敌人图鉴 / 棋子图鉴 / 对局记录 / 内存转储），可自由缩放。
  *
@@ -1077,8 +1079,9 @@ const GROUP: HudWindowGroup = (() => {
     return "info"; // 拿不到窗口（极端情况）：按信息窗那一面画
   }
 })();
-/** 这一窗是不是实况窗（只有它要把内容高度报给 Rust） */
 const IS_LIVE = GROUP === "live";
+const IS_LINEUP = GROUP === "lineup";
+const IS_INFO = GROUP === "info";
 /** OBS 浏览器源（ADR-0226）：玩家一律 `P#`（自己的昵称由趣味数据卡照常显示） */
 const IS_OBS = isObsRuntime();
 
@@ -1092,14 +1095,13 @@ function showsHere(id: HudComponentId): boolean {
 // 口径：「信息类 app」不是把方舟面板换一套配色，而是把**结构和交互**换掉 ——
 // 一个窗口里用 Tab 分页、每页一个工具栏、筛选在顶部、详情不再用遮罩盖住列表。
 // 搜索框 2026-12-06 拿掉了（用户：标题栏的搜索框去了，更多那个按钮展开）——每页只靠筛选条。
-type InfoTab = "enemies" | "chess" | "records" | "lineups" | "dump";
+type InfoTab = "enemies" | "chess" | "records" | "dump";
 
 /** Tab 台账：`devOnly` 的只在开发构建里出现（转储是排查用的，release 不留） */
 const INFO_TABS: readonly { id: InfoTab; label: string; devOnly?: boolean }[] = [
   { id: "enemies", label: "敌人图鉴" },
   { id: "chess", label: "棋子图鉴" },
   { id: "records", label: "对局记录" },
-  { id: "lineups", label: "阵容编辑" },
   { id: "dump", label: "转储", devOnly: true },
 ];
 const infoTabs = computed(() => INFO_TABS.filter((t) => !t.devOnly || DEV_BUILD));
@@ -1465,11 +1467,10 @@ function toggleRecRound(round: number) {
   recOpenRound.value = recOpenRound.value === round ? null : round;
 }
 
-/** 上报一次实况窗的内容高度（逻辑像素）。2px 死区：挡住亚像素抖动导致的来回 `set_size` */
+/** 上报当前 HUD 的内容高度（逻辑像素）。2px 死区挡住亚像素抖动。 */
 let lastReportedH = 0;
 function syncHeight() {
-  // 信息窗是普通可缩放窗口（ADR-0091 §5）：尺寸由用户拖，前端不报高度
-  if (!IS_LIVE) return;
+  if (IS_INFO || lineupEditing.value) return;
   const el = rootEl.value;
   // 数据还没加载完时先不报：这一帧只有一行「加载中…」，会把窗口压成一条
   if (!el || !loaded.value) return;
@@ -1504,6 +1505,17 @@ watch(detailId, () => void nextTick(syncHeight));
  * `最小化` = 把信息窗藏进托盘。Rust 每次变化广播一条 `hud-state`，这里整份替换。
  */
 const winState = ref<HudState | null>(null);
+const lineupEditing = computed(() => IS_LINEUP && winState.value?.lineupEditing === true);
+const compactHud = computed(() => IS_LIVE || (IS_LINEUP && !lineupEditing.value));
+
+// 信息窗和阵容窗共用同一条命令。收起时保留视图，编辑草稿仍在原窗口中。
+async function setLineupWindow(visible: boolean, editing = winState.value?.lineupEditing ?? false) {
+  try {
+    winState.value = await api.setLineup(visible, editing);
+  } catch (e) {
+    void api.logMark(`[lineups] 阵容窗切换失败：${errText(e)}`);
+  }
+}
 
 /** `hud` 那枚开关现在算开还是关（意图，不是「此刻看得见」） */
 const liveWanted = computed(() => winState.value?.liveWanted ?? true);
@@ -1512,11 +1524,11 @@ const liveWaiting = computed(() => liveWanted.value && !(winState.value?.visible
 
 const hudBtnTitle = computed(() => {
   const s = winState.value;
-  if (!s) return "hud：实况窗显示 / 隐藏";
-  if (!s.liveWanted) return "hud：关（点一下显示；离开游戏时会自动隐藏）";
-  if (s.visible) return "hud：显示中（点一下关掉；离开游戏时会自动隐藏）";
-  if (!s.gameRunning) return "hud：开，但游戏没开，暂时不显示";
-  return "hud：开，但前台是别的程序，暂时不显示";
+  if (!s) return "战斗实况";
+  if (!s.liveWanted) return "战斗实况已关闭";
+  if (s.visible) return "战斗实况显示中";
+  if (!s.gameRunning) return "战斗实况 · 游戏未启动";
+  return "战斗实况 · 游戏在后台";
 });
 
 /** 从 Rust 读一次窗口状态（两窗可见性 / 实况窗意图 / 游戏前台）。热键、托盘、按钮都从这儿对齐。 */
@@ -1554,7 +1566,7 @@ function hideToTray() {
  *
  * 用指针捕获而不是 `mousedown`：窗口一直跟着光标跑到屏外也得收得到那个 `pointerup`。
  */
-function dragWindow(label: "hud" | "hud-info", e: PointerEvent) {
+function dragWindow(label: "hud" | "hud-info" | "hud-lineup", e: PointerEvent) {
   if (e.button !== 0) return;
   const t = e.target as Element | null;
   if (t?.closest("button, a, input, select, textarea")) return;
@@ -1573,12 +1585,12 @@ function endDrag() {
 
 /** 信息窗应用栏的拖动 */
 function dragInfo(e: PointerEvent) {
-  dragWindow("hud-info", e);
+  dragWindow(IS_LINEUP ? "hud-lineup" : "hud-info", e);
 }
 
 /** 实况窗首卡块头（以及加载中 / 失败那一行）的拖动 */
 function dragLive(e: PointerEvent) {
-  dragWindow("hud", e);
+  dragWindow(IS_LINEUP ? "hud-lineup" : "hud", e);
 }
 
 
@@ -1717,7 +1729,7 @@ onMounted(async () => {
       // 真正开扫描的是 Rust（`hud.rs::show_info`），这里只把状态拉一次对齐。
       void syncLive();
       // 抓包也在这里再开一次：重新打开 HUD 时上一轮可能已经停了，而 `300` 不会重发。
-      void startNet();
+      if (!IS_LINEUP) void startNet();
     }),
     // 两窗可见性 / 实况窗意图 / 游戏前台变了：Rust 广播整份状态（ADR-0099）
     await listen<HudState>("hud-state", (e) => {
@@ -1753,11 +1765,11 @@ onMounted(async () => {
     // 实况窗外观（ADR-0236）：信息窗设置页写完由 Rust 广播过来，实况窗只更新自己 config 副本。
     // 信息窗是写入方（已经先改了本地那一份）：回声不能倒灌，覆盖它更晚的本地修改。
     await listen<LiveAppearance | null>("live-appearance", (e) => {
-      if (IS_LIVE && !IS_OBS) config.liveAppearance = e.payload ?? null;
+      if (!IS_INFO && !IS_OBS) config.liveAppearance = e.payload ?? null;
     }),
-    // 预设阵容（ADR-0244）：信息窗「阵容编辑」保存后广播给实况窗实时重算推荐
+    // 阵容窗编辑和推荐共用本地预设，避免保存回声覆盖尚未落盘的下一次修改。
     await listen<LineupPreset[] | null>("lineups-updated", (e) => {
-      if (IS_LIVE && !IS_OBS) config.lineups = normalizeLineupPresets(e.payload);
+      if (!IS_LINEUP && !IS_OBS) config.lineups = normalizeLineupPresets(e.payload);
     }),
     await listen<boolean>("lineup-score-mode", (e) => {
       if (!IS_OBS) config.lineupScoreMode = e.payload;
@@ -1783,7 +1795,8 @@ onMounted(async () => {
   // 而 `300` 只在进局 / 重连那一刻发一次 —— 错过就整局没有本局身份（ADR-0059），
   // 而且它现在是**内存扫描的开关依据**（ADR-0060：抓到 `300` 才开扫）。
   // 两个窗口都会调，Rust 侧幂等（已经在跑就只清掉上一份）。
-  void startNet();
+  if (IS_LINEUP) void syncNet();
+  else void startNet();
   const netTick = window.setInterval(() => void syncNet(), 2000);
   unlisteners.push(() => window.clearInterval(netTick));
   // 相机读数轮询（ADR-0139）：转储页的 `▌机位` 段与机位行要跟着游戏走，不能只在点按钮时才更新。
@@ -1795,7 +1808,7 @@ onMounted(async () => {
   // 前端不再 start/stop —— 两个窗口各调一次 stop 会把整锅停掉，且采样与上屏无关。
   // 读数上不上屏也跟它无关：现在只在「对不上」时写 app.log（ADR-0101）。
   //
-  // 数据挂载即读：只剩两个渲染进程（ADR-0091 §7），「浮窗第一次显示才加载」那套懒加载不再需要。
+  // 数据挂载即读。
   void loadData();
   // 设置浮窗里的热键状态与版本信息（ADR-0144）：只有信息窗有那一页
   if (GROUP === "info") {
@@ -1818,7 +1831,7 @@ onMounted(async () => {
     void refreshHotkeyState();
     void loadVersions();
   }
-  // 只有实况窗量高度；信息窗是固定尺寸的可缩放窗口，`syncHeight` 自己会跳过它
+  // 战斗窗和阵容推荐按内容定高。
   const ro = new ResizeObserver(() => syncHeight());
   if (rootEl.value) ro.observe(rootEl.value);
   unlisteners.push(() => ro.disconnect());
@@ -2989,7 +3002,7 @@ function setLiveWidth(e: Event): void {
 /** 「显示」开关：**至少留一张**（全关掉实况窗会剩一块空底，挡住游戏画面上的点击） */
 function toggleLiveCard(id: LiveCardId): void {
   const on = liveCardOn(id);
-  if (on && liveCardsOnCount.value <= 1) return;
+  if (id !== "lineup" && on && liveCardsOnCount.value <= 1) return;
   const cards = { ...(config.liveCards ?? {}) };
   cards[id] = { ...(cards[id] ?? {}), on: !on };
   void patchLiveLayout({ cards });
@@ -3017,17 +3030,17 @@ const shopOverlayEnabled = computed({
  * 显示方式 / 密度。归一化后的默认值就是当前观感；写入口是补丁命令
  * `save_live_appearance`（落盘 + 广播 `live-appearance`）。
  *
- * 只有桌面实况窗（`hud`，非 OBS）拿到这些 CSS 变量与 data 属性 —— OBS 有自己单独的
+ * 桌面战斗实况和阵容推荐沿用同一套卡片外观，OBS 有自己单独的
  * 340×1200 直播版式（ADR-0227 / 0229 / 0231），不跟这份设置走。
  */
 const liveLook = computed(() => normalizeLiveAppearance(config.liveAppearance));
 const liveLookUsesCardFill = computed(() => liveLook.value.cardStyle === "filled");
-const liveLookActive = IS_LIVE && !IS_OBS;
+const liveLookActive = computed(() => compactHud.value && !IS_OBS);
 const liveLookStyle = computed(() =>
-  liveLookActive ? liveAppearanceCssVars(liveLook.value) : undefined,
+  liveLookActive.value ? liveAppearanceCssVars(liveLook.value) : undefined,
 );
 const liveLookAttrs = computed(() =>
-  liveLookActive
+  liveLookActive.value
     ? { "data-lv-style": liveLook.value.cardStyle }
     : {},
 );
@@ -3844,7 +3857,7 @@ async function syncNet() {
     const e = net.value?.stats.lastError;
     // 线程**意外退出**（running=false 且没有错误）就自己拉起来。一局 40 分钟，
     // 中途挂掉没人管的话剩下的时间全白等；30 秒冷却防止一直失败时空转。
-    if (net.value && !net.value.running && !e && Date.now() - netRestartAt > 30_000) {
+    if (!IS_LINEUP && net.value && !net.value.running && !e && Date.now() - netRestartAt > 30_000) {
       netRestartAt = Date.now();
       void startNet();
     }
@@ -5149,6 +5162,7 @@ function runHasIdentity(): boolean {
 }
 
 function persist(why = "") {
+  if (IS_LINEUP) return; // 阵容窗只消费对局状态，避免重复落盘。
   if (why.startsWith("清场")) {
     void api.logMark(`[run] ${GROUP} 落盘(${why}) boss=${run.value.bossId ?? "-"}`);
   }
@@ -5627,7 +5641,7 @@ function resetLiveMatchSelections() {
   transitStopped.value = false;
 }
 
-// ── 信息窗「阵容编辑」状态与持久化 ──
+// ── 阵容窗「阵容编辑」状态与持久化 ──
 const lineupDraft = ref<LineupPreset | null>(null);
 const lineupEditingIsNew = ref(false);
 const lineupTransferOpen = ref(false);
@@ -5721,7 +5735,7 @@ function handleRemoveLineup(id: string): void {
   persistLineups(savedLineups.value.filter((p) => p.id !== id));
 }
 
-// ── 实况窗「阵容推荐」下拉与详情派生 ──
+// ── 阵容窗「阵容推荐」下拉与详情派生 ──
 // 空值表示自动跟随本局第一名，只有玩家手选后才固定阵容。
 const selectedLineupId = ref("");
 const lineupMenuOpen = ref(false);
@@ -5918,11 +5932,11 @@ const activeLineupProgress = computed<LineupProgress | null>(() => {
   });
 });
 
-// 实况窗是唯一写入方。游戏前台与实际客户区由桌面端在显示前复核。
+// 阵容窗是唯一写入方。游戏前台与实际客户区由桌面端在显示前复核。
 const shopOverlayWarning = ref<string | null>(null);
-if (IS_LIVE && !IS_OBS) {
+if (IS_LINEUP && !IS_OBS) {
   const shopOverlayItems = computed<LineupShopTarget[] | null>(() => {
-    if (!shopOverlayEnabled.value || !liveCardOn("lineup") || !liveWanted.value || !winState.value?.visible) {
+    if (!shopOverlayEnabled.value || !winState.value?.lineupVisible) {
       return null;
     }
     // 选悬赏时商店被遮挡，按货位预览，不要求商店机位或已选阵容。
@@ -6042,12 +6056,11 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 </script>
 
 <template>
-  <!-- 两个记录板家族窗口共用这一个根（ADR-0091）：`live` = 实况窗（固定 360 宽、高度跟内容、
-       背景透明），`info` = 信息窗（普通可缩放、内容滚动）。 -->
+  <!-- 战斗和阵容推荐按内容定高，编辑和信息窗使用可滚动的面板。 -->
   <div
     ref="rootEl"
     class="hud"
-    :class="{ live: IS_LIVE, info: !IS_LIVE }"
+    :class="{ live: compactHud, info: !compactHud, lineup: IS_LINEUP }"
     :style="liveLookStyle"
     v-bind="liveLookAttrs"
   >
@@ -6059,22 +6072,30 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
     <!-- 信息窗的应用栏（ADR-0092）：标题 + 状态 + 自检 + 两窗开关 + 退出。整条也是**拖动柄**：
          拖动交给 Rust 的 `hud_drag`（`SetWindowPos` + `SWP_NOACTIVATE`），不走原生拖动 ——
          游戏全屏时我们的窗口点得到但激活不了，原生拖动会原地不动（ADR-0100）。 -->
-    <header v-if="!IS_LIVE" class="ia-bar" @pointerdown="dragInfo" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag">
+    <header v-if="IS_INFO" class="ia-bar" @pointerdown="dragInfo" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag">
       <span class="ia-brand">卫戍 HUD · 阵容版</span>
       <span class="ia-stat" :class="`is-${liveStatus.cls}`" :title="liveStatus.hint || undefined">
         <i />{{ liveStatus.text }}
       </span>
       <span class="grow" />
       <HudSelfCheck :season="live?.season ?? null" />
-      <!-- 两窗各自的开关（ADR-0099）：`hud` = 实况窗的意图（游戏不在前台时会自己藏起来）；
-           「最小化」= 把信息窗藏进托盘。回来一律走托盘左键 / Ctrl+Alt+H。 -->
+      <button
+        class="ia-tbtn"
+        :class="{ on: winState?.lineupVisible }"
+        :aria-pressed="winState?.lineupVisible ?? false"
+        :title="winState?.lineupVisible ? '隐藏阵容窗' : '显示阵容窗'"
+        @click="setLineupWindow(!winState?.lineupVisible)"
+      >
+        阵容
+      </button>
       <button
         class="ia-tbtn"
         :class="{ on: liveWanted, wait: liveWaiting }"
+        :aria-pressed="liveWanted"
         :title="hudBtnTitle"
         @click="toggleLiveWanted"
       >
-        hud
+        战斗
       </button>
       <!-- 三枚窗口控制（用户 2026-12-09）：**设置 → 最小化 → 退出**，按 Windows 标题栏那样
            **合成一组**贴在应用栏右上角 —— 满高、无间距、无边框无圆角，悬停才出底色，
@@ -6107,8 +6128,17 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
       </span>
     </header>
 
+    <header v-else-if="lineupEditing" class="ia-bar" @pointerdown="dragInfo" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag">
+      <span class="ia-brand">阵容编辑</span>
+      <span class="grow" />
+      <button class="ia-tbtn" @click="setLineupWindow(true, false)">返回推荐</button>
+      <span class="ia-winbtns">
+        <button class="ia-winbtn" title="隐藏阵容窗" @click="setLineupWindow(false)">✕</button>
+      </span>
+    </header>
+
     <!-- Tab 栏：一个窗口里分页（ADR-0092）。实况窗没有它。 -->
-    <nav v-if="!IS_LIVE" class="ia-tabs">
+    <nav v-if="IS_INFO" class="ia-tabs">
       <button
         v-for="t in infoTabs"
         :key="t.id"
@@ -6121,8 +6151,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
     </nav>
 
     <!-- 工具栏：每页一行，左边是这一页的标题与计数，右边是筛选 / 视图切换 -->
-    <div v-if="!IS_LIVE" class="ia-tools">
-      <template v-if="infoTab === 'enemies'">
+    <div v-if="IS_INFO || lineupEditing" class="ia-tools">
+      <template v-if="IS_INFO && infoTab === 'enemies'">
         <span class="ia-h1">{{ infoEnemyTiles.length }} 种敌人</span>
         <span class="ia-sub">{{ dexTypes.length }} 类 · 首领 {{ bossDexGroups.reduce((n, g) => n + g.list.length, 0) }}</span>
         <span class="grow" />
@@ -6166,7 +6196,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         <span class="grow" />
       </template>
 
-      <template v-else-if="infoTab === 'lineups'">
+      <template v-else-if="lineupEditing">
         <template v-if="lineupDraft">
           <button class="ia-back" @click="cancelEditLineup">‹ 返回列表</button>
           <span class="ia-h1">{{ lineupEditingIsNew ? "新建阵容" : "编辑阵容" }}</span>
@@ -6225,6 +6255,14 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
            没删 —— 「内存转储（临时）」把它当一行文本打出来，排查时还看得到。 -->
 
 
+
+      <!-- 首领卡隐藏时仍需给战斗窗留一处可拖动的块头。 -->
+      <div v-if="IS_LIVE && !IS_OBS && !liveCardOn('boss')" class="st-block">
+        <div class="st-bh is-drag shut" @pointerdown="dragLive" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag">
+          <b>战斗实况</b>
+          <i>{{ liveStatus.text }}</i>
+        </div>
+      </div>
 
       <!-- ① 本局首领（用户 2026-12-06：放到第一个）：游戏里看不到名字 / 头像 / 四维；
            隐藏首领第 15 回合才出现（ADR-0093）。折叠走块头右侧那枚箭头（ADR-0098：块头本身是拖动柄）。 -->
@@ -6430,16 +6468,16 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 
       <!-- ②b 阵容推荐（ADR-0244）：按本局禁用盟约与个人禁用干员排除不可用体系，
            触发上限缺失的体系自动降档，按实时梯度降序排列；下拉切换后显示干员需求、推荐策略与运营思路。
-           仅在桌面实况窗渲染（OBS 直播源不带下拉交互，也不下发 bannedUnits）。 -->
+           仅在桌面阵容窗渲染。 -->
       <section
-        v-if="showsHere('lineup') && !IS_OBS && liveCardOn('lineup')"
+        v-if="showsHere('lineup') && !IS_OBS && !lineupEditing"
         class="hud-lineup ia-section"
       >
         <div class="st-block">
           <div
-            class="st-bh"
+            class="st-bh is-drag"
             :class="{ shut: shut('lineup') }"
-            @click="toggleLiveBlock('lineup')"
+            @pointerdown="dragLive" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag"
           >
             <b>阵容推荐</b>
             <i>{{ lineupHeadStat }}</i>
@@ -6457,6 +6495,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                   {{ mode.label }}
                 </button>
               </span>
+              <button class="st-seg-btn lu-edit" @click="setLineupWindow(true, true)">编辑</button>
               <button
                 class="st-fold"
                 :title="shut('lineup') ? '展开' : '折叠'"
@@ -6464,6 +6503,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
               >
                 <span class="st-chev" />
               </button>
+              <button class="st-fold" title="隐藏阵容窗" @click="setLineupWindow(false)">✕</button>
             </span>
           </div>
 
@@ -6476,7 +6516,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
             <p v-else-if="!availableLineups.length" class="hud-empty">本局没有可用预设阵容</p>
 
             <template v-else-if="activeLineup">
-              <!-- DOM 内自绘下拉（实况窗 focusable:false，不走原生 <select> 弹窗，且随文档流自动撑高窗口） -->
+              <!-- 自绘下拉随文档流自动撑高窗口。 -->
               <button
                 type="button"
                 class="lu-pick"
@@ -8251,8 +8291,8 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 
       </section>
 
-      <!-- ④b 阵容编辑（ADR-0244）：信息窗右侧常驻标签页，从数据集组建并保存预设阵容 -->
-      <section v-if="showsHere('lineups') && infoTab === 'lineups'" class="hud-lineups ia-section">
+      <!-- 切回推荐时保留未保存的草稿和折叠状态。 -->
+      <section v-if="showsHere('lineups')" v-show="lineupEditing" class="hud-lineups ia-section">
         <LineupTab
           ref="lineupTabRef"
           :lineups="savedLineups"
@@ -8808,12 +8848,28 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
               默认折叠
             </label>
           </div>
+        </div>
+
+        <div class="set-group">
+          <p class="set-group-h">阵容窗</p>
+          <div class="set-row">
+            <span class="set-k">阵容推荐</span>
+            <span class="grow" />
+            <label class="set-tgl">
+              <input type="checkbox" :checked="liveCardOn('lineup')" @change="toggleLiveCard('lineup')" />
+              自动显示
+            </label>
+            <label class="set-tgl">
+              <input type="checkbox" :checked="liveCardFoldedDefault('lineup')" @change="toggleLiveCardFolded('lineup')" />
+              默认折叠
+            </label>
+          </div>
           <label class="set-row">
             <span class="set-k">游戏内抓卡提醒</span>
             <span class="grow" />
             <span class="set-tgl">
-              <input v-model="shopOverlayEnabled" type="checkbox" :disabled="!liveCardOn('lineup')" />
-              {{ liveCardOn('lineup') ? "开启" : "阵容推荐已隐藏" }}
+              <input v-model="shopOverlayEnabled" type="checkbox" />
+              {{ shopOverlayEnabled && !winState?.lineupVisible ? "阵容窗隐藏中" : "开启" }}
             </span>
           </label>
         </div>
@@ -11960,10 +12016,24 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   background: rgba(196, 137, 122, 0.14);
   color: #d69c8c;
 }
-/* ≤400：状态标让位（自检胶囊仍然在，出问题看得出来） */
-@media (max-width: 400px) {
+/* 窄窗先给两个 HUD 开关和最右侧的窗口按钮留位。 */
+@media (max-width: 520px) {
   .ia-stat {
     display: none;
+  }
+  .ia-bar {
+    gap: 4px;
+  }
+  .ia-bar .ia-brand {
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ia-bar .ia-tbtn {
+    padding-inline: 6px;
+  }
+  .ia-bar .ia-winbtn {
+    width: 30px;
   }
 }
 
@@ -13480,7 +13550,51 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   border-color: transparent;
 }
 
-/* ── 实况窗「阵容推荐」卡片（ADR-0244）── */
+/* ── 阵容窗「阵容推荐」卡片 ── */
+.lineup .ia-bar {
+  cursor: move;
+}
+.hud-lineup .st-bh {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.hud.live .hud-lineup .st-bh b {
+  color: var(--ak-text);
+  font-size: calc(11px * var(--lv-fs-title, 1));
+  letter-spacing: 0.04em;
+}
+.hud.live .hud-lineup .st-bh i,
+.hud.live .hud-lineup .st-seg-btn {
+  font-size: calc(10px * var(--lv-fs-title, 1));
+  color: var(--ak-dim);
+}
+.hud.live .hud-lineup .st-seg-btn.on {
+  color: #d8b071;
+}
+.hud.live .hud-lineup .st-seg-btn:hover,
+.hud.live .hud-lineup .lu-edit {
+  color: var(--ak-text);
+}
+.hud-lineup .st-bh-end {
+  flex: none;
+}
+.hud-lineup .st-fold {
+  color: var(--ak-dim);
+  height: 20px;
+  width: 20px;
+  margin: 0;
+}
+.hud-lineup .st-fold:hover {
+  color: var(--ak-text);
+  background: rgba(255, 255, 255, 0.1);
+}
+.hud-lineup .lu-edit {
+  border-color: var(--ak-line-2);
+  padding-inline: 7px;
+}
+.hud-lineup .lu-edit:hover {
+  border-color: var(--ak-gold);
+}
 .lu-body {
   display: flex;
   flex-direction: column;

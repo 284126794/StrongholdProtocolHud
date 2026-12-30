@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
- * 信息窗「阵容编辑」页（ADR-0244）：
+ * 阵容窗「阵容编辑」页（ADR-0244、0262）：
  *   · 列表态：展示已保存的预设阵容（顺序可上移 / 下移、复制、编辑、两步删除），
- *     对局已识别禁用信息时同步标出每套阵容的本局状态（可用 / 降档 / 扣分 / 已排除）；
+ *     对局已识别禁用信息时同步标出每套阵容的本局状态（可用 / 降档 / 加减分 / 已排除）；
  *   · 编辑态：设置名称、优先级梯度或分数、必需盟约与盟约任选组、
  *     干员需求与干员任选组、道中抓卡、装备需求、上限变化降档规则、推荐开局策略与运营思路文本。
  *
@@ -20,6 +20,7 @@ import {
   exportLineupsJson,
   formatExclusionSummary,
   formatLineupChanges,
+  formatLineupPenalty,
   LINEUP_POINTS_PER_TIER,
   LINEUP_TIERS,
   parseLineupsImport,
@@ -205,7 +206,7 @@ function ceilingRuleSummary(r: LineupCeilingRule): string {
     segs.push(`${allMulti ? "同遇" : "遇"} ${encountered.join(allMulti ? " + " : " / ")}`);
   }
   const change = props.scoreMode
-    ? `${-(r.penalty ?? r.drop * LINEUP_POINTS_PER_TIER)}分`
+    ? formatLineupPenalty(r.penalty ?? r.drop * LINEUP_POINTS_PER_TIER)
     : `-${r.drop}档`;
   const head = `${segs.join(" · ")} → ${change}`;
   return r.note ? `${head}（${r.note}）` : head;
@@ -363,7 +364,6 @@ const equipmentById = computed(() => {
   }
   return pool;
 });
-const equipmentPoolOpen = ref(false);
 const equipmentQuery = ref("");
 const filteredEquipment = computed(() => {
   const keyword = equipmentQuery.value.trim().toLowerCase();
@@ -403,18 +403,18 @@ interface ScoreLimit {
   group?: LineupBondGroup | LineupMemberGroup;
 }
 
-// 只列已选限制。任选组的分值跟随组对象，删除前一组不会改变后一组的扣分。
+// 只列已选限制。任选组的分值跟随组对象，删除前一组不会改变后一组的分值。
 const scoreLimits = computed(() => {
   const p = form.value;
   const rows: ScoreLimit[] = [
-    ...p.requiredBonds.map((id) => ({ key: `requiredBonds:${id}`, label: `必需盟约 · ${bondNameOf(id)}` })),
-    ...p.requireBannedBonds.map((id) => ({ key: `requireBannedBonds:${id}`, label: `必禁盟约 · ${bondNameOf(id)}` })),
-    ...p.requireBannedChars.map((id) => ({ key: `requireBannedChars:${id}`, label: `必禁干员 · ${charNameOf(id)}` })),
-    ...p.avoidBossIds.map((id) => ({ key: `avoidBossIds:${id}`, label: `忌遇首领 · ${bossNameOf(id)}` })),
-    ...p.avoidEnemyTypes.map((id) => ({ key: `avoidEnemyTypes:${id}`, label: `忌遇特训 · ${enemyTypeNameOf(id)}` })),
+    ...p.requiredBonds.map((id) => ({ key: `requiredBonds:${id}`, label: `必需盟约被禁 · ${bondNameOf(id)}` })),
+    ...p.requireBannedBonds.map((id) => ({ key: `requireBannedBonds:${id}`, label: `必禁盟约未禁 · ${bondNameOf(id)}` })),
+    ...p.requireBannedChars.map((id) => ({ key: `requireBannedChars:${id}`, label: `必禁干员未禁 · ${charNameOf(id)}` })),
+    ...p.avoidBossIds.map((id) => ({ key: `avoidBossIds:${id}`, label: `遇到首领 · ${bossNameOf(id)}` })),
+    ...p.avoidEnemyTypes.map((id) => ({ key: `avoidEnemyTypes:${id}`, label: `遇到特训 · ${enemyTypeNameOf(id)}` })),
   ];
   for (const m of p.members) {
-    if (m.required) rows.push({ key: `members:${m.charId}`, label: `必要干员 · ${charNameOf(m.charId)}` });
+    if (m.required) rows.push({ key: `members:${m.charId}`, label: `必要干员被禁 · ${charNameOf(m.charId)}` });
   }
   p.bondGroups.forEach((group, i) => {
     if (!group.bondIds.length) return;
@@ -452,15 +452,24 @@ watch(scoreLimits, (current, previous) => {
   }
 });
 
-// 限制扣分框清空后仍可继续输入，失焦后显示默认扣分。
+// 编辑时用 -0 保留加分方向，继续输入时仍按加分处理。
+function penaltySign(penalty = 0) {
+  return penalty < 0 || Object.is(penalty, -0) ? -1 : 1;
+}
+
+// 清空时保留输入框，失焦后显示默认分值。上限的默认扣分跟随档数。
 const blankPenaltyKey = ref("");
-function scoreInput(event: Event, limitKey?: string): number | undefined {
+function scoreInput(event: Event, key?: string, penalty?: number, drop?: number): number | undefined {
   const input = event.target as HTMLInputElement;
-  if (limitKey) blankPenaltyKey.value = input.value ? "" : limitKey;
-  if (!input.value) return undefined;
+  if (key) blankPenaltyKey.value = input.value ? "" : key;
+  const sign = penaltySign(penalty);
+  if (!input.value) {
+    if (!key || (drop !== undefined && sign > 0)) return undefined;
+    return sign * (drop ?? 1) * LINEUP_POINTS_PER_TIER;
+  }
   const value = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(input.valueAsNumber)));
   if (input.value !== String(value)) input.value = String(value);
-  return value;
+  return sign * value;
 }
 
 /**
@@ -479,6 +488,14 @@ type OpPickTarget =
   | { kind: "requireBanned" };
 
 const opTarget = ref<OpPickTarget>({ kind: "main" });
+const opPool = ref<HTMLDetailsElement | null>(null);
+function selectOperators(target: OpPickTarget) {
+  opTarget.value = target;
+  if (!opPool.value) return;
+  opPool.value.open = true;
+  opPool.value.scrollIntoView({ block: "nearest" });
+}
+
 const opQuery = ref("");
 const opTier = ref(0);
 const opCoreFilter = ref<string[]>([]);
@@ -486,23 +503,7 @@ const opAddFilter = ref<string[]>([]);
 const opNoCore = ref(false);
 const opFilterGroup = ref<"" | "tier" | "core" | "add">("");
 
-const bandPickerOpen = ref(false);
 const bandQuery = ref("");
-const ceilingEnvOpenIds = ref<Set<string>>(new Set());
-
-function isCeilingEnvOpen(rule: LineupCeilingRule): boolean {
-  return (
-    ceilingEnvOpenIds.value.has(rule.id) ||
-    Boolean(rule.bossIds?.length || rule.enemyTypes?.length)
-  );
-}
-
-function toggleCeilingEnvOpen(ruleId: string) {
-  const next = new Set(ceilingEnvOpenIds.value);
-  if (next.has(ruleId)) next.delete(ruleId);
-  else next.add(ruleId);
-  ceilingEnvOpenIds.value = next;
-}
 
 watch(
   () => props.draft,
@@ -512,7 +513,6 @@ watch(
     blankPenaltyKey.value = "";
     if (!Array.isArray(form.value.avoidBossIds)) form.value.avoidBossIds = [];
     if (!Array.isArray(form.value.avoidEnemyTypes)) form.value.avoidEnemyTypes = [];
-    ceilingEnvOpenIds.value = new Set();
     opTarget.value = { kind: "main" };
     opQuery.value = "";
     opTier.value = 0;
@@ -520,10 +520,8 @@ watch(
     opAddFilter.value = [];
     opNoCore.value = false;
     opFilterGroup.value = "";
-    equipmentPoolOpen.value = false;
     equipmentQuery.value = "";
     equipmentOwnerIndex.value = 0;
-    bandPickerOpen.value = false;
     bandQuery.value = "";
   },
   { immediate: true },
@@ -623,7 +621,7 @@ function removeMainMember(charId: string) {
 
 function addMemberGroup() {
   form.value.memberGroups.push({ need: 1, required: true, members: [] });
-  opTarget.value = { kind: "group", index: form.value.memberGroups.length - 1 };
+  selectOperators({ kind: "group", index: form.value.memberGroups.length - 1 });
 }
 
 function removeMemberGroup(index: number) {
@@ -1027,8 +1025,8 @@ defineExpose({ submitSave });
               </span>
               <strong class="lt-card-name" :title="p.name">{{ p.name }}</strong>
               <span v-if="ev?.excluded" class="lt-status bad">已排除</span>
-              <span v-else-if="drop > 0" class="lt-status warn">
-                {{ scoreMode ? `扣${drop}分` : `降${drop}档` }}
+              <span v-else-if="drop !== 0" class="lt-status" :class="drop < 0 ? 'ok' : 'warn'">
+                {{ scoreMode ? formatLineupPenalty(drop) : `降${drop}档` }}
               </span>
               <span v-else-if="ev" class="lt-status ok">本局可用</span>
             </button>
@@ -1079,7 +1077,7 @@ defineExpose({ submitSave });
           <div
             v-if="ev && (ev.excluded || changes.length)"
             class="lt-status-banner"
-            :class="ev.excluded ? 'bad' : 'warn'"
+            :class="ev.excluded ? 'bad' : drop < 0 ? 'ok' : 'warn'"
           >
             <template v-if="ev.excluded">
               已排除 · {{ formatExclusionSummary(ev, nameLookup) }}
@@ -1255,12 +1253,12 @@ defineExpose({ submitSave });
             </div>
           </div>
 
-          <!-- 忌遇首领 / 特训（命中即排除） -->
+          <!-- 首领 / 特训 -->
           <div
             v-if="p.avoidBossIds.length || p.avoidEnemyTypes.length"
             class="lt-row"
           >
-            <span class="lt-k">忌遇</span>
+            <span class="lt-k">{{ scoreMode ? "遇到" : "忌遇" }}</span>
             <div class="lt-tags">
               <span
                 v-for="bid in p.avoidBossIds"
@@ -1315,7 +1313,7 @@ defineExpose({ submitSave });
     </template>
 
     <!-- ── 编辑态 ── -->
-    <div v-else class="lt-editor">
+    <div v-else :key="form.id" class="lt-editor">
       <!-- 1. 名称与优先级 -->
       <div class="lt-block">
         <div class="lt-form-row">
@@ -1360,8 +1358,11 @@ defineExpose({ submitSave });
           </div>
         </div>
 
-        <details v-if="scoreMode && scoreLimits.length" class="lt-penalties" open>
-          <summary class="lt-label">限制条件 · {{ scoreLimits.length }} 条</summary>
+        <details v-if="scoreMode && scoreLimits.length" class="lt-penalties">
+          <summary class="lt-sec-head">
+            <span class="lt-label">限制条件</span>
+            <span class="lt-count">{{ scoreLimits.length }} 条 · 排除 / 扣分 / 加分</span>
+          </summary>
           <div class="lt-penalty-grid">
             <div
               v-for="item in scoreLimits"
@@ -1381,13 +1382,15 @@ defineExpose({ submitSave });
                   排除
                 </button>
                 <button
+                  v-for="sign in [1, -1]"
+                  :key="sign"
                   type="button"
                   class="lt-seg-btn sm"
-                  :class="{ on: item.penalty !== undefined }"
-                  :aria-pressed="item.penalty !== undefined"
-                  @click="setLimitPenalty(item, item.penalty ?? LINEUP_POINTS_PER_TIER)"
+                  :class="{ on: item.penalty !== undefined && penaltySign(item.penalty) === sign }"
+                  :aria-pressed="item.penalty !== undefined && penaltySign(item.penalty) === sign"
+                  @click="setLimitPenalty(item, sign * Math.abs(item.penalty ?? LINEUP_POINTS_PER_TIER))"
                 >
-                  扣分
+                  {{ sign < 0 ? "加分" : "扣分" }}
                 </button>
               </div>
               <input
@@ -1396,10 +1399,10 @@ defineExpose({ submitSave });
                 min="0"
                 step="1"
                 class="lt-input sm lt-penalty-input"
-                :aria-label="`${item.label} 扣分`"
+                :aria-label="`${item.label} ${penaltySign(item.penalty) < 0 ? '加分' : '扣分'}`"
                 :placeholder="String(LINEUP_POINTS_PER_TIER)"
-                :value="blankPenaltyKey === item.key ? '' : item.penalty"
-                @input="setLimitPenalty(item, scoreInput($event, item.key) ?? LINEUP_POINTS_PER_TIER)"
+                :value="blankPenaltyKey === item.key ? '' : Math.abs(item.penalty)"
+                @input="setLimitPenalty(item, scoreInput($event, item.key, item.penalty))"
                 @blur="blankPenaltyKey = ''"
               />
             </div>
@@ -1408,13 +1411,11 @@ defineExpose({ submitSave });
       </div>
 
       <!-- 2. 盟约与必禁准入条件 -->
-      <div class="lt-block">
-        <div class="lt-sec-head">
+      <details class="lt-block">
+        <summary class="lt-sec-head">
           <span class="lt-label">{{ scoreMode ? "必需盟约" : "必需盟约（存在才可选）" }}</span>
           <span class="lt-count">{{ form.requiredBonds.length }} 个</span>
-          <span class="grow" />
-          <button type="button" class="lt-mini-btn" @click="addBondGroup">+ 盟约任选组</button>
-        </div>
+        </summary>
 
         <div class="lt-bond-section">
           <span class="lt-sub-k">核心</span>
@@ -1463,137 +1464,135 @@ defineExpose({ submitSave });
             </button>
           </div>
         </div>
+      </details>
 
-        <!-- 必禁条件（不存在才作为选项，ADR-0246 §3） -->
-        <div class="lt-subcard" :class="{ active: opTarget.kind === 'requireBanned' }">
-          <div class="lt-subcard-head">
-            <span class="lt-sub-title">{{ scoreMode ? "必禁条件" : "必禁条件（不存在才可选）" }}</span>
-            <span class="lt-count">
-              {{ form.requireBannedBonds.length }} 盟约 · {{ form.requireBannedChars.length }} 干员
-            </span>
-            <span class="grow" />
+      <!-- 必禁条件（不存在才作为选项，ADR-0246 §3） -->
+      <details class="lt-block" :class="{ active: opTarget.kind === 'requireBanned' }">
+        <summary class="lt-sec-head">
+          <span class="lt-label">{{ scoreMode ? "必禁条件" : "必禁条件（不存在才可选）" }}</span>
+          <span class="lt-count">
+            {{ form.requireBannedBonds.length }} 盟约 · {{ form.requireBannedChars.length }} 干员
+          </span>
+        </summary>
+        <div class="lt-sec-head">
+          <button
+            type="button"
+            class="lt-mini-btn"
+            :class="{ on: opTarget.kind === 'requireBanned' }"
+            @click="selectOperators({ kind: 'requireBanned' })"
+          >
+            选必禁干员
+          </button>
+        </div>
+        <div class="lt-bond-section">
+          <span class="lt-sub-k">核心</span>
+          <div class="lt-chip-wrap">
             <button
+              v-for="b in coreBonds"
+              :key="`rbc-${b.bondId}`"
               type="button"
-              class="lt-mini-btn"
-              :class="{ on: opTarget.kind === 'requireBanned' }"
-              @click="
-                opTarget =
-                  opTarget.kind === 'requireBanned'
-                    ? { kind: 'main' }
-                    : { kind: 'requireBanned' }
-              "
+              class="lt-bchip sm"
+              :class="{
+                'on-ban': form.requireBannedBonds.includes(b.bondId),
+                banned: isBondBanned(b.bondId),
+              }"
+              :title="bondTipOf(b.bondId)"
+              @click="toggleRequireBannedBond(b.bondId)"
             >
-              {{ opTarget.kind === "requireBanned" ? "选人中" : "选必禁干员" }}
+              {{ b.name }}
             </button>
           </div>
-          <div class="lt-bond-section">
-            <span class="lt-sub-k">核心</span>
-            <div class="lt-chip-wrap">
-              <button
-                v-for="b in coreBonds"
-                :key="`rbc-${b.bondId}`"
-                type="button"
-                class="lt-bchip sm"
-                :class="{
-                  'on-ban': form.requireBannedBonds.includes(b.bondId),
-                  banned: isBondBanned(b.bondId),
-                }"
-                :title="bondTipOf(b.bondId)"
-                @click="toggleRequireBannedBond(b.bondId)"
-              >
-                {{ b.name }}
-              </button>
-            </div>
-          </div>
-          <div class="lt-bond-section">
-            <span class="lt-sub-k">附加</span>
-            <div class="lt-chip-wrap">
-              <button
-                v-for="b in extraBonds"
-                :key="`rbe-${b.bondId}`"
-                type="button"
-                class="lt-bchip sm"
-                :class="{
-                  'on-ban': form.requireBannedBonds.includes(b.bondId),
-                  banned: isBondBanned(b.bondId),
-                }"
-                :title="bondTipOf(b.bondId)"
-                @click="toggleRequireBannedBond(b.bondId)"
-              >
-                {{ b.name }}
-              </button>
-            </div>
-          </div>
-          <div v-if="form.requireBannedChars.length" class="lt-picked-ops">
-            <span v-for="cid in form.requireBannedChars" :key="`rbop-${cid}`" class="lt-edit-op req-ban">
-              <span class="lt-op-face">
-                <img
-                  v-if="!badAvatars.has(cid)"
-                  :src="`/avatar/${cid}.png`"
-                  alt=""
-                  loading="lazy"
-                  @error="markAvatarBad(cid)"
-                />
-                <span v-else class="lt-op-letter">{{ charInitial(charNameOf(cid)) }}</span>
-              </span>
-              <span class="lt-op-name">{{ charNameOf(cid) }}</span>
-              <button type="button" class="lt-op-x" @click="removeRequireBannedChar(cid)">×</button>
-            </span>
+        </div>
+        <div class="lt-bond-section">
+          <span class="lt-sub-k">附加</span>
+          <div class="lt-chip-wrap">
+            <button
+              v-for="b in extraBonds"
+              :key="`rbe-${b.bondId}`"
+              type="button"
+              class="lt-bchip sm"
+              :class="{
+                'on-ban': form.requireBannedBonds.includes(b.bondId),
+                banned: isBondBanned(b.bondId),
+              }"
+              :title="bondTipOf(b.bondId)"
+              @click="toggleRequireBannedBond(b.bondId)"
+            >
+              {{ b.name }}
+            </button>
           </div>
         </div>
-
-        <!-- 忌遇首领 / 特训（命中即排除，ADR-0247 §2） -->
-        <div
-          v-if="enemyTypeOptList.length || bossOptList.length"
-          class="lt-subcard"
-        >
-          <div class="lt-subcard-head">
-            <span class="lt-sub-title">{{ scoreMode ? "忌遇首领 / 特训" : "忌遇首领 / 特训（命中即排除）" }}</span>
-            <span class="lt-count">
-              {{ form.avoidBossIds.length }} 首领 · {{ form.avoidEnemyTypes.length }} 特训
+        <div v-if="form.requireBannedChars.length" class="lt-picked-ops">
+          <span v-for="cid in form.requireBannedChars" :key="`rbop-${cid}`" class="lt-edit-op req-ban">
+            <span class="lt-op-face">
+              <img
+                v-if="!badAvatars.has(cid)"
+                :src="`/avatar/${cid}.png`"
+                alt=""
+                loading="lazy"
+                @error="markAvatarBad(cid)"
+              />
+              <span v-else class="lt-op-letter">{{ charInitial(charNameOf(cid)) }}</span>
             </span>
-          </div>
-          <div v-if="enemyTypeOptList.length" class="lt-bond-section">
-            <span class="lt-sub-k">特训</span>
-            <div class="lt-chip-wrap">
-              <button
-                v-for="et in enemyTypeOptList"
-                :key="`aet-${et.type}`"
-                type="button"
-                class="lt-bchip sm"
-                :class="{
-                  'on-ban': form.avoidEnemyTypes.includes(et.type),
-                  banned: isEnemyTypeLive(et.type),
-                }"
-                :title="`${et.name}：${et.description}`"
-                @click="toggleAvoidEnemyType(et.type)"
-              >
-                <HudIcon kind="type" :name="et.icon" :size="13" />
-                {{ et.short }}
-              </button>
-            </div>
-          </div>
-          <div v-if="bossOptList.length" class="lt-bond-section">
-            <span class="lt-sub-k">首领</span>
-            <div class="lt-chip-wrap">
-              <button
-                v-for="bo in bossOptList"
-                :key="`abo-${bo.bossId}`"
-                type="button"
-                class="lt-bchip sm"
-                :class="{
-                  'on-ban': form.avoidBossIds.includes(bo.bossId),
-                  banned: isBossLive(bo.bossId),
-                }"
-                @click="toggleAvoidBoss(bo.bossId)"
-              >
-                {{ bo.name }}
-              </button>
-            </div>
+            <span class="lt-op-name">{{ charNameOf(cid) }}</span>
+            <button type="button" class="lt-op-x" @click="removeRequireBannedChar(cid)">×</button>
+          </span>
+        </div>
+      </details>
+
+      <!-- 首领 / 特训（ADR-0247 §2） -->
+      <details v-if="enemyTypeOptList.length || bossOptList.length" class="lt-block">
+        <summary class="lt-sec-head">
+          <span class="lt-label">{{ scoreMode ? "首领 / 特训" : "忌遇首领 / 特训（命中即排除）" }}</span>
+          <span class="lt-count">
+            {{ form.avoidBossIds.length }} 首领 · {{ form.avoidEnemyTypes.length }} 特训
+          </span>
+        </summary>
+        <div v-if="enemyTypeOptList.length" class="lt-bond-section">
+          <span class="lt-sub-k">特训</span>
+          <div class="lt-chip-wrap">
+            <button
+              v-for="et in enemyTypeOptList"
+              :key="`aet-${et.type}`"
+              type="button"
+              class="lt-bchip sm"
+              :class="{
+                'on-ban': form.avoidEnemyTypes.includes(et.type),
+                banned: isEnemyTypeLive(et.type),
+              }"
+              :title="`${et.name}：${et.description}`"
+              @click="toggleAvoidEnemyType(et.type)"
+            >
+              <HudIcon kind="type" :name="et.icon" :size="13" />
+              {{ et.short }}
+            </button>
           </div>
         </div>
+        <div v-if="bossOptList.length" class="lt-bond-section">
+          <span class="lt-sub-k">首领</span>
+          <div class="lt-chip-wrap">
+            <button
+              v-for="bo in bossOptList"
+              :key="`abo-${bo.bossId}`"
+              type="button"
+              class="lt-bchip sm"
+              :class="{
+                'on-ban': form.avoidBossIds.includes(bo.bossId),
+                banned: isBossLive(bo.bossId),
+              }"
+              @click="toggleAvoidBoss(bo.bossId)"
+            >
+              {{ bo.name }}
+            </button>
+          </div>
+        </div>
+      </details>
 
-        <!-- 盟约任选条件组 -->
+      <details class="lt-block">
+        <summary class="lt-sec-head">
+          <span class="lt-label">盟约任选组</span>
+          <span class="lt-count">{{ form.bondGroups.length }} 组</span>
+        </summary>
         <div
           v-for="(bg, gi) in form.bondGroups"
           :key="`ebg-${gi}`"
@@ -1630,20 +1629,22 @@ defineExpose({ submitSave });
             </button>
           </div>
         </div>
-      </div>
+        <button type="button" class="lt-mini-btn" @click="addBondGroup">+ 盟约任选组</button>
+      </details>
 
       <!-- 3. 上限变化规则（降档不排除，ADR-0244 / ADR-0246） -->
-      <div class="lt-block">
-        <div class="lt-sec-head">
-          <span class="lt-label">{{ scoreMode ? "上限变化（命中扣分）" : "上限变化（缺席降档，不排除）" }}</span>
+      <details class="lt-block">
+        <summary class="lt-sec-head">
+          <span class="lt-label">{{ scoreMode ? "上限变化（命中加减分）" : "上限变化（命中降档，不排除）" }}</span>
           <span class="lt-count">{{ form.ceilingRules.length }} 条</span>
-          <span class="grow" />
+        </summary>
+        <div class="lt-sec-head">
           <div v-if="form.ceilingRules.length > 1" class="lt-seg sm">
             <button
               type="button"
               class="lt-seg-btn sm"
               :class="{ on: form.ceilingCombine !== 'max' }"
-              :title="scoreMode ? '多条上限规则同时触发时累加扣分' : '多条上限规则同时触发时累加降档'"
+              :title="scoreMode ? '多条上限规则同时触发时累加分值' : '多条上限规则同时触发时累加降档'"
               @click="setCeilingCombine('sum')"
             >
               多条叠加
@@ -1652,7 +1653,7 @@ defineExpose({ submitSave });
               type="button"
               class="lt-seg-btn sm"
               :class="{ on: form.ceilingCombine === 'max' }"
-              :title="scoreMode ? '仅取最高单条扣分' : '多条上限规则同时触发时仅取最高单条降档'"
+              :title="scoreMode ? '取绝对值最大的单条调整，同值取第一条' : '多条上限规则同时触发时仅取最高单条降档'"
               @click="setCeilingCombine('max')"
             >
               多条不叠加
@@ -1674,7 +1675,7 @@ defineExpose({ submitSave });
                 type="button"
                 class="lt-seg-btn sm"
                 :class="{ on: rule.match !== 'all' }"
-                :title="scoreMode ? '任一条件命中只扣一次' : '任一被禁即降一次（全部被禁也只降一次）'"
+                :title="scoreMode ? '任一条件命中只计一次' : '任一条件命中只降一次'"
                 @click="setCeilingRuleMatch(ri, 'any')"
               >
                 任一（或）
@@ -1683,27 +1684,39 @@ defineExpose({ submitSave });
                 type="button"
                 class="lt-seg-btn sm"
                 :class="{ on: rule.match === 'all' }"
-                :title="scoreMode ? '全部条件命中才扣分' : '所选条件全部被禁时才降档'"
+                :title="scoreMode ? '全部条件命中才计分' : '全部条件命中才降档'"
                 @click="setCeilingRuleMatch(ri, 'all')"
               >
                 全部（且）
               </button>
             </div>
-            <label v-if="scoreMode" class="lt-stepper">
-              扣
+            <div v-if="scoreMode" class="lt-sec-head">
+              <div class="lt-seg sm" role="group" :aria-label="`上限规则 #${ri + 1} 计分`">
+                <button
+                  v-for="sign in [1, -1]"
+                  :key="sign"
+                  type="button"
+                  class="lt-seg-btn sm"
+                  :class="{ on: penaltySign(rule.penalty) === sign }"
+                  :aria-pressed="penaltySign(rule.penalty) === sign"
+                  @click="rule.penalty = sign * Math.abs(rule.penalty ?? rule.drop * LINEUP_POINTS_PER_TIER)"
+                >
+                  {{ sign < 0 ? "加分" : "扣分" }}
+                </button>
+              </div>
               <input
                 type="number"
                 min="0"
                 step="1"
                 class="lt-input sm lt-rule-penalty"
-                :aria-label="`上限规则 #${ri + 1} 扣分`"
+                :aria-label="`上限规则 #${ri + 1} ${penaltySign(rule.penalty) < 0 ? '加分' : '扣分'}`"
                 :placeholder="String(rule.drop * LINEUP_POINTS_PER_TIER)"
                 :title="`默认 ${rule.drop * LINEUP_POINTS_PER_TIER} 分`"
-                :value="rule.penalty"
-                @input="rule.penalty = scoreInput($event)"
+                :value="blankPenaltyKey === rule.id || rule.penalty === undefined ? '' : Math.abs(rule.penalty)"
+                @input="rule.penalty = scoreInput($event, rule.id, rule.penalty, rule.drop)"
+                @blur="blankPenaltyKey = ''"
               />
-              分
-            </label>
+            </div>
             <span v-else class="lt-stepper">
               降
               <button type="button" :disabled="rule.drop <= 1" @click="shiftCeilingDrop(ri, -1)">−</button>
@@ -1713,49 +1726,40 @@ defineExpose({ submitSave });
             </span>
             <span class="grow" />
             <button
-              v-if="enemyTypeOptList.length || bossOptList.length"
-              type="button"
-              class="lt-mini-btn"
-              :class="{ on: isCeilingEnvOpen(rule) }"
-              @click="toggleCeilingEnvOpen(rule.id)"
-            >
-              首领/特训<template v-if="(rule.bossIds?.length ?? 0) + (rule.enemyTypes?.length ?? 0) > 0">
-                · {{ (rule.bossIds?.length ?? 0) + (rule.enemyTypes?.length ?? 0) }}
-              </template>
-            </button>
-            <button
               type="button"
               class="lt-mini-btn"
               :class="{ on: opTarget.kind === 'ceiling' && opTarget.index === ri }"
-              @click="
-                opTarget =
-                  opTarget.kind === 'ceiling' && opTarget.index === ri
-                    ? { kind: 'main' }
-                    : { kind: 'ceiling', index: ri }
-              "
+              @click="selectOperators({ kind: 'ceiling', index: ri })"
             >
-              {{ opTarget.kind === "ceiling" && opTarget.index === ri ? "选人中" : "选干员" }}
+              选干员
             </button>
             <button type="button" class="lt-del-inline" @click="removeCeilingRule(ri)">删除</button>
           </div>
 
-          <div class="lt-chip-wrap">
-            <button
-              v-for="b in orderedBonds"
-              :key="b.bondId"
-              type="button"
-              class="lt-bchip sm"
-              :class="{ on: rule.bondIds.includes(b.bondId) }"
-              @click="toggleCeilingBond(ri, b.bondId)"
-            >
-              {{ b.name }}
-            </button>
-          </div>
+          <details class="lt-ceil-env">
+            <summary class="lt-sec-head">
+              <span class="lt-label">盟约</span>
+              <span class="lt-count">{{ rule.bondIds.length }} 个</span>
+            </summary>
+            <div class="lt-chip-wrap">
+              <button
+                v-for="b in orderedBonds"
+                :key="b.bondId"
+                type="button"
+                class="lt-bchip sm"
+                :class="{ on: rule.bondIds.includes(b.bondId) }"
+                @click="toggleCeilingBond(ri, b.bondId)"
+              >
+                {{ b.name }}
+              </button>
+            </div>
+          </details>
 
-          <div
-            v-if="isCeilingEnvOpen(rule) && (enemyTypeOptList.length || bossOptList.length)"
-            class="lt-ceil-env"
-          >
+          <details v-if="enemyTypeOptList.length || bossOptList.length" class="lt-ceil-env">
+            <summary class="lt-sec-head">
+              <span class="lt-label">首领 / 特训</span>
+              <span class="lt-count">{{ rule.bossIds?.length ?? 0 }} 首领 · {{ rule.enemyTypes?.length ?? 0 }} 特训</span>
+            </summary>
             <div v-if="enemyTypeOptList.length" class="lt-bond-section">
               <span class="lt-sub-k">特训</span>
               <div class="lt-chip-wrap">
@@ -1793,7 +1797,7 @@ defineExpose({ submitSave });
                 </button>
               </div>
             </div>
-          </div>
+          </details>
 
           <div v-if="rule.charIds.length" class="lt-picked-ops">
             <span v-for="cid in rule.charIds" :key="cid" class="lt-edit-op">
@@ -1820,23 +1824,14 @@ defineExpose({ submitSave });
             placeholder="变阵说明（可选，如：无谢拉格转纯叙拉古）"
           />
         </div>
-      </div>
+      </details>
 
       <!-- 4. 推荐策略与运营思路 -->
-      <div class="lt-block">
-        <div class="lt-sec-head">
-          <span class="lt-label">推荐开局策略（可空）</span>
-          <span class="lt-count">{{ form.bandIds.length ? `${form.bandIds.length} 个` : "未指定" }}</span>
-          <span class="grow" />
-          <button
-            type="button"
-            class="lt-mini-btn"
-            :class="{ on: bandPickerOpen }"
-            @click="bandPickerOpen = !bandPickerOpen"
-          >
-            {{ bandPickerOpen ? "收起策略库" : "选择策略" }}
-          </button>
-        </div>
+      <details class="lt-block">
+        <summary class="lt-sec-head">
+          <span class="lt-label">推荐开局策略</span>
+          <span class="lt-count">{{ form.bandIds.length }} 个</span>
+        </summary>
 
         <div v-if="form.bandIds.length" class="lt-tags">
           <span
@@ -1855,7 +1850,7 @@ defineExpose({ submitSave });
           </span>
         </div>
 
-        <div v-if="bandPickerOpen" class="lt-band-picker">
+        <div class="lt-band-picker">
           <input
             v-model="bandQuery"
             class="lt-input sm"
@@ -1877,33 +1872,31 @@ defineExpose({ submitSave });
             </button>
           </div>
         </div>
+      </details>
 
-        <label class="lt-field">
+      <details class="lt-block">
+        <summary class="lt-sec-head">
           <span class="lt-label">运营思路</span>
-          <textarea
-            v-model="form.notes"
-            class="lt-textarea"
-            rows="4"
-            maxlength="2000"
-            placeholder="前中期过渡、搜卡节奏、核心站位与变阵思路"
-          />
-        </label>
-      </div>
+          <span class="lt-count">{{ form.notes.length }} 字</span>
+        </summary>
+        <textarea
+          v-model="form.notes"
+          aria-label="运营思路"
+          class="lt-textarea"
+          rows="4"
+          maxlength="2000"
+          placeholder="前中期过渡、搜卡节奏、核心站位与变阵思路"
+        />
+      </details>
 
       <!-- 5. 阵容干员需求 + 数据集干员池 -->
-      <div class="lt-block">
-        <div class="lt-sec-head">
+      <details class="lt-block">
+        <summary class="lt-sec-head">
           <span class="lt-label">阵容干员需求</span>
-          <span class="lt-count">{{ form.members.length }} 名</span>
-          <span class="grow" />
-          <button
-            v-if="opTarget.kind !== 'main'"
-            type="button"
-            class="lt-mini-btn on"
-            @click="opTarget = { kind: 'main' }"
-          >
-            切回固定干员
-          </button>
+          <span class="lt-count">{{ form.members.length }} 名 · {{ form.memberGroups.length }} 任选组</span>
+        </summary>
+        <div class="lt-sec-head">
+          <button type="button" class="lt-mini-btn" @click="selectOperators({ kind: 'main' })">选固定干员</button>
           <button type="button" class="lt-mini-btn" @click="addMemberGroup">+ 干员任选组</button>
         </div>
 
@@ -1979,14 +1972,9 @@ defineExpose({ submitSave });
               type="button"
               class="lt-mini-btn"
               :class="{ on: opTarget.kind === 'group' && opTarget.index === gi }"
-              @click="
-                opTarget =
-                  opTarget.kind === 'group' && opTarget.index === gi
-                    ? { kind: 'main' }
-                    : { kind: 'group', index: gi }
-              "
+              @click="selectOperators({ kind: 'group', index: gi })"
             >
-              {{ opTarget.kind === "group" && opTarget.index === gi ? "选人中" : "往本组加人" }}
+              往本组加人
             </button>
             <button type="button" class="lt-del-inline" @click="removeMemberGroup(gi)">删除组</button>
           </div>
@@ -2022,57 +2010,71 @@ defineExpose({ submitSave });
           </div>
           <p v-else class="lt-muted">未添加组员</p>
         </div>
+      </details>
 
-        <div class="lt-subcard" :class="{ active: opTarget.kind === 'transit' }">
-          <div class="lt-subcard-head">
-            <span class="lt-sub-title">道中抓卡</span>
-            <span class="lt-count">{{ form.transitMembers.length }} 名 · 仅商店提醒，不计入最终阵容</span>
-            <span class="grow" />
+      <details class="lt-block" :class="{ active: opTarget.kind === 'transit' }">
+        <summary class="lt-sec-head">
+          <span class="lt-label">道中抓卡</span>
+          <span class="lt-count">{{ form.transitMembers.length }} 名 · 仅商店提醒，不计入最终阵容</span>
+        </summary>
+        <div class="lt-sec-head">
+          <button
+            type="button"
+            class="lt-mini-btn"
+            :class="{ on: opTarget.kind === 'transit' }"
+            @click="selectOperators({ kind: 'transit' })"
+          >
+            选道中干员
+          </button>
+        </div>
+        <div v-if="form.transitMembers.length" class="lt-picked-ops">
+          <span
+            v-for="(m, i) in form.transitMembers"
+            :key="m.charId"
+            class="lt-edit-op"
+            :class="{ elite: m.elite }"
+          >
+            <span class="lt-op-face">
+              <img
+                v-if="!badAvatars.has(m.charId)"
+                :src="`/avatar/${m.charId}.png`"
+                alt=""
+                loading="lazy"
+                @error="markAvatarBad(m.charId)"
+              />
+              <span v-else class="lt-op-letter">{{ charInitial(charNameOf(m.charId)) }}</span>
+            </span>
+            <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
             <button
               type="button"
-              class="lt-mini-btn"
-              :class="{ on: opTarget.kind === 'transit' }"
-              @click="opTarget = opTarget.kind === 'transit' ? { kind: 'main' } : { kind: 'transit' }"
+              class="lt-flag elite"
+              :class="{ on: m.elite }"
+              title="目标精锐"
+              @click="toggleMemberElite(m)"
             >
-              {{ opTarget.kind === "transit" ? "选人中" : "选道中干员" }}
+              精
             </button>
-          </div>
-          <div v-if="form.transitMembers.length" class="lt-picked-ops">
-            <span
-              v-for="(m, i) in form.transitMembers"
-              :key="m.charId"
-              class="lt-edit-op"
-              :class="{ elite: m.elite }"
-            >
-              <span class="lt-op-face">
-                <img
-                  v-if="!badAvatars.has(m.charId)"
-                  :src="`/avatar/${m.charId}.png`"
-                  alt=""
-                  loading="lazy"
-                  @error="markAvatarBad(m.charId)"
-                />
-                <span v-else class="lt-op-letter">{{ charInitial(charNameOf(m.charId)) }}</span>
-              </span>
-              <span class="lt-op-name">{{ charNameOf(m.charId) }}</span>
-              <button
-                type="button"
-                class="lt-flag elite"
-                :class="{ on: m.elite }"
-                title="目标精锐"
-                @click="toggleMemberElite(m)"
-              >
-                精
-              </button>
-              <button type="button" class="lt-op-x" @click="form.transitMembers.splice(i, 1)">×</button>
-            </span>
-          </div>
+            <button type="button" class="lt-op-x" @click="form.transitMembers.splice(i, 1)">×</button>
+          </span>
         </div>
+      </details>
 
-        <!-- 数据集干员选择器 -->
+      <!-- 各来源共用同一份干员池，切换目标时自动展开。 -->
+      <details ref="opPool" class="lt-block lt-op-pool">
+        <summary class="lt-sec-head">
+          <span class="lt-label">干员池</span>
+          <span class="lt-target-tag">当前加入：{{ opTargetLabel }}</span>
+        </summary>
         <div class="lt-pool-box">
           <div class="lt-pool-bar">
-            <span class="lt-target-tag">当前加入：{{ opTargetLabel }}</span>
+            <button
+              v-if="opTarget.kind !== 'main'"
+              type="button"
+              class="lt-mini-btn on"
+              @click="opTarget = { kind: 'main' }"
+            >
+              切回固定干员
+            </button>
             <input
               v-model="opQuery"
               class="lt-input sm grow"
@@ -2190,25 +2192,19 @@ defineExpose({ submitSave });
             </button>
           </div>
         </div>
-      </div>
+      </details>
 
-      <div class="lt-block lt-equipment">
-        <div class="lt-sec-head">
+      <details class="lt-block lt-equipment">
+        <summary class="lt-sec-head">
           <span class="lt-label">装备需求</span>
+          <span class="lt-count">{{ draftOwners.reduce((n, o) => n + (o.target.equipment?.length ?? 0), 0) }} 件</span>
+        </summary>
+        <div class="lt-sec-head">
           <select v-model="equipmentOwnerIndex" class="lt-input sm lt-equip-owner" aria-label="装备归属">
             <option v-for="(owner, i) in draftOwners" :key="i" :value="i">
               {{ owner.label }}{{ owner.target.equipment?.length ? ` · ${owner.target.equipment.length} 件` : "" }}
             </option>
           </select>
-          <button
-            type="button"
-            class="lt-mini-btn lt-equip-toggle"
-            :class="{ on: equipmentPoolOpen }"
-            :aria-expanded="equipmentPoolOpen"
-            @click="equipmentPoolOpen = !equipmentPoolOpen"
-          >
-            {{ equipmentPoolOpen ? "收起装备池" : "+ 选装备" }}
-          </button>
         </div>
         <div v-if="equipmentTarget.equipment?.length" class="lt-picked-ops lt-equip-picked">
           <span
@@ -2238,7 +2234,7 @@ defineExpose({ submitSave });
           </span>
         </div>
         <span v-if="equipmentSlotWarning" class="lt-count lt-equip-warning">{{ equipmentSlotWarning }}</span>
-        <div v-if="equipmentPoolOpen" class="lt-pool-box">
+        <div class="lt-pool-box">
           <div class="lt-pool-bar">
             <input v-model="equipmentQuery" type="search" class="lt-input sm grow" placeholder="筛选装备名" />
             <span class="lt-count">{{ filteredEquipment.length }} 种</span>
@@ -2261,7 +2257,7 @@ defineExpose({ submitSave });
             </button>
           </div>
         </div>
-      </div>
+      </details>
 
       <div class="lt-foot">
         <button type="button" class="lt-act" @click="emit('cancel')">取消</button>
@@ -2327,7 +2323,8 @@ defineExpose({ submitSave });
   font: inherit;
   cursor: pointer;
 }
-.lt-card-toggle::before {
+.lt-card-toggle::before,
+.lt-editor summary::before {
   content: "";
   flex: none;
   width: 6px;
@@ -2336,7 +2333,8 @@ defineExpose({ submitSave });
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(-45deg);
 }
-.lt-card-toggle[aria-expanded="true"]::before {
+.lt-card-toggle[aria-expanded="true"]::before,
+.lt-editor details[open] > summary::before {
   transform: rotate(45deg);
 }
 .lt-card-toggle:hover,
@@ -2388,7 +2386,8 @@ defineExpose({ submitSave });
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.lt-status.ok {
+.lt-status.ok,
+.lt-status-banner.ok {
   background: rgba(91, 201, 138, 0.14);
   color: #82dba9;
 }
@@ -2618,7 +2617,7 @@ defineExpose({ submitSave });
 .lt-editor {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 7px;
 }
 .lt-block {
   display: flex;
@@ -2669,12 +2668,23 @@ defineExpose({ submitSave });
 .lt-base-score {
   width: 120px;
 }
-.lt-penalties summary {
+.lt-editor summary {
+  list-style: none;
+  min-height: 18px;
+  color: var(--ia-text-3);
+  user-select: none;
   cursor: pointer;
+}
+.lt-editor summary:hover,
+.lt-editor summary:hover .lt-label {
+  color: var(--ia-text);
+}
+.lt-editor details.lt-block {
+  padding: 8px 11px;
 }
 .lt-penalty-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 282px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 315px), 1fr));
   gap: 3px 14px;
   margin-top: 6px;
 }
@@ -2870,7 +2880,8 @@ defineExpose({ submitSave });
   border-radius: 6px;
   background: var(--ia-bg);
 }
-.lt-subcard.active {
+.lt-subcard.active,
+.lt-block.active {
   border-color: var(--ia-accent-dim);
 }
 .lt-subcard-head {

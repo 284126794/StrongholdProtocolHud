@@ -28,6 +28,7 @@ const DEFAULTS: Config = {
   hudRun: null,
   hudPos: null,
   hudInfoPos: null,
+  hudLineupPos: null,
   hudInfoSize: null,
   // 实况窗（ADR-0143）：宽度缺省 320、卡片全显示且默认展开（两个 null = 全用缺省口径）
   liveWidth: null,

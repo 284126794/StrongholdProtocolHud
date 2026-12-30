@@ -5,7 +5,8 @@ import { isPreviewRuntime, previewLabel } from "./browserPreview";
 import "./style.css";
 
 /**
- * 三个窗口共用同一份前端产物，按窗口 label 决定挂载哪个根组件（ADR-0091）：
+ * 四个窗口共用同一份前端产物，按窗口 label 决定挂载哪个根组件（ADR-0262）：
+ * `hud-lineup`（阵容推荐和编辑）、
  * `hud`（实况窗：游戏状态 / 盟约 / 悬赏）与 `hud-info`（信息窗：敌人图鉴 / 棋子图鉴 /
  * 对局记录 / 内存转储）挂 `HudApp.vue`，由它按 label 切成只看自己那一组；
  * `hud-overlay`（游戏画面路线覆盖层，ADR-0071）挂 `StageOverlay.vue`。
@@ -115,6 +116,7 @@ safeLog(`entry boot label=${label}`);
 const rootLoaders: Record<string, () => Promise<{ default: Component }>> = {
   hud: () => import("./components/HudApp.vue"),
   "hud-info": () => import("./components/HudApp.vue"),
+  "hud-lineup": () => import("./components/HudApp.vue"),
   // 游戏画面上的路线覆盖层（ADR-0071）：它只画线，不参与两个记录板窗口的任何一块
   "hud-overlay": () => import("./components/StageOverlay.vue"),
 };

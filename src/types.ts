@@ -53,6 +53,8 @@ export interface Config {
   hudRun?: HudRun | null;
   /** 实况窗（`hud`）位置（拖动结束后由 Rust 防抖落盘） */
   hudPos: HudPos | null;
+  /** 独立阵容窗位置 */
+  hudLineupPos: HudPos | null;
   /** 信息窗（`hud-info`）位置（同上） */
   hudInfoPos: HudPos | null;
   /** 信息窗（`hud-info`）尺寸：用户拖多大就是多大（ADR-0091 §5） */

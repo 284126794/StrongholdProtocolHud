@@ -32,7 +32,7 @@ body {
   height: 100%;
 }
 
-/* 两个记录板家族窗口 + 覆盖层都是无边框透明窗口：整页背景必须透明，只保留组件自己的内容
+/* 三个记录板家族窗口 + 覆盖层都是无边框透明窗口：整页背景必须透明，只保留组件自己的内容
    （HUD 是半透明记录板，窗口本身也要透明才看得见下面的游戏） */
 html[data-window="pet"],
 html[data-window="pet"] body,
@@ -42,6 +42,8 @@ html[data-window="hud"],
 html[data-window="hud"] body,
 html[data-window="hud-info"],
 html[data-window="hud-info"] body,
+html[data-window="hud-lineup"],
+html[data-window="hud-lineup"] body,
 html[data-window="hud-overlay"],
 html[data-window="hud-overlay"] body {
   background: transparent;
@@ -76,4 +78,13 @@ html[data-preview-hud] #app {
 }
 html[data-preview-hud][data-window="hud-info"] #app {
   width: 560px;
+}
+html[data-window="hud-lineup"] #app {
+  overflow-y: auto;
+}
+html[data-preview-hud][data-window="hud-lineup"] #app {
+  width: 360px;
+}
+html[data-preview-hud][data-window="hud-lineup"] #app:has(.hud.info) {
+  width: min(760px, 100%);
 }

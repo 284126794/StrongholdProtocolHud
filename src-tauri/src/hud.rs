@@ -3,9 +3,10 @@
 // 为什么单独一个文件：HUD 的窗口行为（内容尺寸、位置记忆、全局热键）和覆盖层
 // （`overlay.rs`）一件都不共用，混在几百行的 `lib.rs` 里没人找得到。
 //
-// 2026-12-05（ADR-0091）：七块组件各开一个浮窗那套（ADR-0039）整套下线，只剩**两个**窗口：
+// 记录板窗口分工（ADR-0091、ADR-0262）：
 //
 //   · `hud`      = **实况窗**：游戏状态 / 盟约 / 悬赏。宽固定 320、高度跟内容、整窗透明。
+//   · `hud-lineup` = **阵容窗**：推荐时高度跟内容，编辑时扩为可缩放的输入面板。
 //   · `hud-info` = **信息窗**：敌人图鉴 / 棋子图鉴 / 对局记录 / 内存转储。普通置顶窗，用户自由缩放。
 //
 // 三条硬要求：
@@ -14,10 +15,10 @@
 //   2. **实况窗高度跟着内容长、宽固定 320**：高度在不同状态下差很多（展开一类特训敌人多一整块、
 //      详情卡打开更高），由前端量出来交给 `resize_hud`，别让用户自己拉窗口。信息窗反过来 ——
 //      用户拖多大就是多大（`config.hud_info_size`），内容在窗口里滚动（ADR-0091 §5）。
-//   3. **打开和点击都不抢焦点**：只 `show()`，从不 `set_focus()` —— 焦点一跳，游戏就切出去了。
+//   3. **实况窗打开和点击都不抢焦点**：只 `show()`，从不 `set_focus()`。
 //      光有「打开时不聚焦」（`focus: false`）不够：用户点一下 HUD 上的按钮，窗口照样被激活，
 //      游戏一失焦就静音。所以实况窗还钉了 `focusable: false`（Windows 上是 `WS_EX_NOACTIVATE`，
-//      见 `tauri.conf.json`）。信息窗是**可交互**的那一面（`focusable: true`），它才配吃键盘 / 滚动。
+//      见 `tauri.conf.json`）。阵容推荐同样不抢焦点，进入编辑时才允许聚焦输入。
 //
 // 2026-12-06（ADR-0094）：**鼠标穿透整套删掉**（用户：「点击穿透也不要了」）。实况窗以前常态
 // 点透到游戏、靠 `Ctrl+Alt+L` 与信息窗那枚开关解锁；现在它一直收鼠标（`focusable: false` 保证
@@ -35,6 +36,15 @@ use crate::{log_line, win_of, AppState};
 /// **实况窗**的 label：`tauri.conf.json` 里必须有同名一项，`src/main.ts` 的 `rootLoaders` 也要有它
 /// （否则窗口建出来是个白页）。
 pub const HUD_LABEL: &str = "hud";
+
+/// 阵容推荐与编辑共用同一窗口（ADR-0262）。
+pub const LINEUP_LABEL: &str = "hud-lineup";
+pub const LINEUP_WIDTH: f64 = 360.0;
+pub const LINEUP_HEIGHT_MIN: f64 = 48.0;
+const LINEUP_EDIT_WIDTH: f64 = 760.0;
+const LINEUP_EDIT_HEIGHT: f64 = 820.0;
+const LINEUP_EDIT_WIDTH_MIN: f64 = 480.0;
+const LINEUP_EDIT_HEIGHT_MIN: f64 = 320.0;
 
 /// **信息窗**的 label（同上；挂 `HudApp.vue` 的 `info` 分组）
 pub const INFO_LABEL: &str = "hud-info";
@@ -66,7 +76,7 @@ pub const INFO_HEIGHT_DEFAULT: f64 = 820.0;
 pub const INFO_WIDTH_MIN: f64 = 320.0;
 pub const INFO_HEIGHT_MIN: f64 = 240.0;
 
-/// 首次打开时离屏幕右缘 / 上缘的留白（逻辑像素）；之后完全由用户拖到哪记到哪。
+/// 首次打开时离屏幕边缘的留白（逻辑像素）；之后由用户拖动。
 const HUD_MARGIN: f64 = 24.0;
 
 /// 两个窗口并排时的间隙（逻辑像素）。
@@ -80,6 +90,10 @@ const POS_SAVE_DEBOUNCE_MS: u64 = 400;
 /// 实际可见 = 意图 && 游戏开着 && 前台是游戏或本 HUD —— 用户 2026-12-06：「实况窗如果游戏不在前台
 /// 自动隐藏，如果游戏在前台则以信息窗的按钮优先」。所以「自动」只做过滤，永远不覆盖用户的选择。
 static LIVE_WANTED: AtomicBool = AtomicBool::new(true);
+
+/// 手动显隐后不再随游戏前台切换。隐藏时保留编辑模式，页面和草稿仍在。
+static LINEUP_AUTO: AtomicBool = AtomicBool::new(true);
+static LINEUP_EDITING: AtomicBool = AtomicBool::new(false);
 
 /// 游戏进程还开着吗（`Arknights.exe` 在不在）。`start_foreground_watch` 每 400 ms 轮一次。
 static GAME_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -107,18 +121,19 @@ const FOREGROUND_POLL_MS: u64 = 400;
 /// 会出现「点一下托盘菜单，看板先消失、关掉菜单再冒出来」。显示是先给的，只有藏要等。
 const HIDE_AFTER_MS: u64 = 700;
 
-/// 实况窗上一次前端量到的内容高度（`f64` 的位模式）。
+/// 实况和阵容推荐各自上一次量到的内容高度（`f64` 的位模式）。
 ///
 /// 为什么记着它：再打开 HUD 时直接用上次的高度，不会先按默认高度画一帧再跳（用户看到的是窗口
 /// 从 556 蹦到 500 那种抽动）。0 = 还没量过 → 用 `HUD_HEIGHT_DEFAULT`。
 static LAST_CONTENT_H: AtomicU64 = AtomicU64::new(0);
+static LINEUP_CONTENT_H: AtomicU64 = AtomicU64::new(0);
 
 /// 信息窗当前的尺寸（逻辑像素，两个 `f64` 的位模式）。`0` = 还没写过 → 用默认尺寸。
 static INFO_W: AtomicU64 = AtomicU64::new(0);
 static INFO_H: AtomicU64 = AtomicU64::new(0);
 
-/// 位置落盘线程的发送端（`setup` 里建一次）。`0` = 实况窗，`1` = 信息窗。
-static POS_TX: [OnceLock<Sender<(i32, i32)>>; 2] = [OnceLock::new(), OnceLock::new()];
+/// 每个窗口分别防抖，拖动一个窗口不影响其他窗口的位置。
+static POS_TX: [OnceLock<Sender<(i32, i32)>>; 3] = [const { OnceLock::new() }; 3];
 
 /// 信息窗尺寸落盘线程的发送端（逻辑像素）。
 static INFO_SIZE_TX: OnceLock<Sender<(f64, f64)>> = OnceLock::new();
@@ -130,6 +145,8 @@ enum PosTarget {
     Live,
     /// 信息窗：`config.hud_info_pos`（物理像素）
     Info,
+    /// 阵容窗：`config.hud_lineup_pos`（物理像素）
+    Lineup,
 }
 
 impl PosTarget {
@@ -137,11 +154,12 @@ impl PosTarget {
         match self {
             PosTarget::Live => 0,
             PosTarget::Info => 1,
+            PosTarget::Lineup => 2,
         }
     }
 }
 
-/// HUD 两个窗口的状态（给前端画窗口头 / 自检面板用，ADR-0099）。
+/// HUD 各窗口的状态（给前端画窗口头 / 自检面板用，ADR-0099、ADR-0262）。
 #[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct HudState {
@@ -149,6 +167,8 @@ pub struct HudState {
     visible: bool,
     /// 信息窗可见吗
     info_visible: bool,
+    lineup_visible: bool,
+    lineup_editing: bool,
     /// 实况窗的「用户意图」—— 应用栏那枚 `hud` 按钮 / 托盘勾选画的是这个
     live_wanted: bool,
     /// 游戏进程还开着吗（关掉游戏之后看板不该留在桌面上）
@@ -187,10 +207,6 @@ fn with_cfg<R>(app: &tauri::AppHandle, f: impl FnOnce(&mut crate::config::Config
     Some(f(&mut cfg, &path))
 }
 
-fn last_content_h() -> f64 {
-    f64::from_bits(LAST_CONTENT_H.load(Ordering::SeqCst))
-}
-
 /// 配置里记住的实况窗位置（物理像素）
 fn saved_pos(app: &tauri::AppHandle) -> Option<PetPos> {
     with_cfg(app, |cfg, _| cfg.hud_pos.clone()).flatten()
@@ -223,9 +239,7 @@ fn live_width(app: &tauri::AppHandle) -> f64 {
 /// 只动宽度：`plan_hud` 会顺带把位置夹回显示器内（右缘加宽可能顶出屏幕）。
 /// 拿不到内容高度时用 `HUD_HEIGHT_DEFAULT`；下一拍前端量完会再纠一次。
 pub fn apply_live_width(app: &tauri::AppHandle) {
-    let h = last_content_h();
-    let h = if h.is_finite() && h > 0.0 { h } else { HUD_HEIGHT_DEFAULT };
-    if let Ok(plan) = plan_hud(app, h, saved_pos(app)) {
+    if let Ok(plan) = plan_hud(app, HUD_LABEL, false) {
         let _ = apply_hud(app, HUD_LABEL, &plan);
     }
 }
@@ -286,9 +300,9 @@ fn info_default_pos(
     }
 }
 
-/// HUD 该落在哪块显示器：优先实况窗自己当前那块，其次主显示器。
-fn monitor_rect(app: &tauri::AppHandle) -> Option<(i32, i32, i32, i32)> {
-    let m = win_of(app, HUD_LABEL)
+/// HUD 该落在哪块显示器：优先对应窗口当前那块，其次主显示器。
+fn monitor_rect(app: &tauri::AppHandle, label: &str) -> Option<(i32, i32, i32, i32)> {
+    let m = win_of(app, label)
         .and_then(|h| h.current_monitor().ok().flatten())
         .or_else(|| app.primary_monitor().ok().flatten())?;
     Some((
@@ -299,42 +313,69 @@ fn monitor_rect(app: &tauri::AppHandle) -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-/// 算一次实况窗的摆放方案：宽 = 配置 `liveWidth`（ADR-0143，缺省 `HUD_WIDTH`，显示器特别窄时夹一下），
-/// 高 = 前端量的内容高度，位置 = 记住的（夹进显示器）。
+/// 实况和阵容推荐各自记住内容高度和位置。编辑使用独立的起始尺寸。
 fn plan_hud(
     app: &tauri::AppHandle,
-    content_h: f64,
-    saved: Option<PetPos>,
+    label: &str,
+    editing: bool,
 ) -> Result<HudPlan, String> {
-    let hud = win_of(app, HUD_LABEL).ok_or("实况窗不存在")?;
+    let hud = win_of(app, label).ok_or("HUD 窗口不存在")?;
     let scale = hud.scale_factor().unwrap_or(1.0);
-    let (left, top, mon_w, mon_h) = monitor_rect(app).unwrap_or((0, 0, 1920, 1080));
+    let monitor = monitor_rect(app, label).unwrap_or((0, 0, 1920, 1080));
+    let lineup = label == LINEUP_LABEL;
+    let (saved, height) = if lineup {
+        (
+            with_cfg(app, |cfg, _| cfg.hud_lineup_pos.clone()).flatten(),
+            &LINEUP_CONTENT_H,
+        )
+    } else {
+        (saved_pos(app), &LAST_CONTENT_H)
+    };
+    let content_h = f64::from_bits(height.load(Ordering::SeqCst));
+    let want_w = if lineup { LINEUP_WIDTH } else { live_width(app) };
+    Ok(fit_hud(monitor, scale, saved, want_w, content_h, lineup, editing))
+}
 
+/// 窗口尺寸用逻辑像素，落点用物理像素。分离窗口查询以便测试缩放和负坐标副屏。
+fn fit_hud(
+    monitor: (i32, i32, i32, i32),
+    scale: f64,
+    saved: Option<PetPos>,
+    want_w: f64,
+    content_h: f64,
+    lineup: bool,
+    editing: bool,
+) -> HudPlan {
+    let (left, top, mon_w, mon_h) = monitor;
     // 高度：前端量的（逻辑像素）→ 夹到「不低于一行字、不超过显示器（留上下留白）」
-    let want = if content_h.is_finite() && content_h > 0.0 {
+    let want = if editing {
+        LINEUP_EDIT_HEIGHT
+    } else if content_h.is_finite() && content_h > 0.0 {
         content_h
     } else {
         HUD_HEIGHT_DEFAULT
     };
-    let max_h = ((mon_h as f64) / scale - 2.0 * HUD_MARGIN).max(HUD_HEIGHT_MIN);
-    let h = want.clamp(HUD_HEIGHT_MIN, max_h);
+    let min_h = if lineup { LINEUP_HEIGHT_MIN } else { HUD_HEIGHT_MIN };
+    let max_h = (mon_h as f64 / scale - 2.0 * HUD_MARGIN).max(min_h);
+    let h = want.clamp(min_h, max_h);
     // 宽度：用户配的那一档（ADR-0143）；显示器特别窄时还是夹一下，宁可窄一点也不能横出屏幕
-    let want_w = live_width(app);
-    let max_w = ((mon_w as f64) / scale - 2.0 * HUD_MARGIN).max(HUD_WIDTH_MIN);
-    let w = want_w.min(max_w);
+    let min_w = if lineup { INFO_WIDTH_MIN } else { HUD_WIDTH_MIN };
+    let max_w = (mon_w as f64 / scale - 2.0 * HUD_MARGIN).max(min_w);
+    let w = if editing { LINEUP_EDIT_WIDTH } else { want_w }.min(max_w);
 
-    // 位置：记住的优先；第一次打开落在**右上角**（游戏里的可操作区一般不在那儿）
+    // 首次打开阵容在左、实况在右，之后各自沿用上次的位置。
     let w_px = (w * scale).round() as i32;
     let h_px = (h * scale).round() as i32;
     let margin = (HUD_MARGIN * scale).round() as i32;
     let (x0, y0) = match saved {
         Some(p) => (p.x, p.y),
+        None if lineup => (left + margin, top + margin),
         None => (left + mon_w - w_px - margin, top + margin),
     };
     // 整窗留在显示器内：换分辨率 / 拔副屏之后，记住的坐标可能已经落到屏幕外
     let x = x0.clamp(left, (left + mon_w - w_px).max(left));
     let y = y0.clamp(top, (top + mon_h - h_px).max(top));
-    Ok(HudPlan { w, h, x, y })
+    HudPlan { w, h, x, y }
 }
 
 /// 算一次信息窗的摆放方案：尺寸 = 用户拖出来的（夹进显示器），位置 = 记住的 / 贴实况窗左边。
@@ -346,7 +387,7 @@ fn plan_hud(
 fn plan_info(app: &tauri::AppHandle, live: Option<(i32, i32)>) -> Result<HudPlan, String> {
     let win = win_of(app, INFO_LABEL).ok_or("信息窗不存在")?;
     let scale = win.scale_factor().unwrap_or(1.0);
-    let (left, top, mon_w, mon_h) = monitor_rect(app).unwrap_or((0, 0, 1920, 1080));
+    let (left, top, mon_w, mon_h) = monitor_rect(app, HUD_LABEL).unwrap_or((0, 0, 1920, 1080));
     let (want_w, want_h) = info_size(app);
     let (w, h) = clamp_info_size(want_w, want_h, mon_w as f64 / scale, mon_h as f64 / scale);
 
@@ -388,7 +429,7 @@ fn apply_hud(app: &tauri::AppHandle, label: &str, plan: &HudPlan) -> Result<(), 
 
 /// 建窗后的一次性接线：隐藏、把关闭请求变成「收起」、起位置 / 尺寸落盘线程。
 ///
-/// 顺序有讲究（同 `lib.rs` 起窗口那一段）：`tauri.conf.json` 里两个窗口都是 `visible: false` 建的，
+/// 顺序有讲究（同 `lib.rs` 起窗口那一段）：`tauri.conf.json` 里各窗口都是 `visible: false` 建的，
 /// 显示时机由 `open_hud` 决定（先摆好尺寸位置再 `show()`），否则会先在 Windows 的级联位置
 /// 露一下再跳过去。
 pub fn setup(app: &tauri::AppHandle) {
@@ -408,6 +449,16 @@ pub fn setup(app: &tauri::AppHandle) {
         }
     });
     start_pos_saver(app.clone(), PosTarget::Live);
+    start_pos_saver(app.clone(), PosTarget::Lineup);
+    if let Some(lineup) = win_of(app, LINEUP_LABEL) {
+        let handle = app.clone();
+        lineup.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = hud_set_lineup(handle.clone(), false, false);
+            }
+        });
+    }
     // 信息窗的两条落盘线程**先起**：下面 `apply_hud` 会触发 `Moved` / `Resized`，
     // 线程没起的话那两条事件只会在日志里刷「落盘线程没起」。
     start_pos_saver(app.clone(), PosTarget::Info);
@@ -422,7 +473,7 @@ pub fn setup(app: &tauri::AppHandle) {
             load_info_size(app);
             // 冷启动第一帧就按记住的尺寸 / 位置摆，不让用户看见它先蹦一下。
             // 「贴实况窗左边」按**实况窗将要落的那里**算（同一个 plan_hud），不读窗口坐标。
-            let live_at = plan_hud(app, last_content_h(), saved_pos(app))
+            let live_at = plan_hud(app, HUD_LABEL, false)
                 .ok()
                 .map(|p| (p.x, p.y));
             if let Ok(plan) = plan_info(app, live_at) {
@@ -446,7 +497,7 @@ pub fn setup(app: &tauri::AppHandle) {
     }
 }
 
-// ---- 两个窗口各自的显示 / 隐藏（ADR-0099）----
+// ---- 各窗口独立显示 / 隐藏（ADR-0099、ADR-0262）----
 //
 // 用户 2026-12-06：「信息窗和实况窗我都不想常驻，并且希望可以各自隐藏、显示」。
 // 于是「可见」从「一次动作」变成**每个窗口自己的一份状态**：
@@ -454,6 +505,7 @@ pub fn setup(app: &tauri::AppHandle) {
 //   · 信息窗：`Ctrl+Alt+H`（热键）/ 托盘左键 / 应用栏「最小化」—— 想藏就藏，想叫就叫得回来。
 //   · 实况窗：`LIVE_WANTED`（用户意图）&& `GAME_FOREGROUND`（游戏在前台）。
 //     「自动隐藏」只做过滤，永远不覆盖用户的选择（用户：「以信息窗的按钮优先」）。
+//   · 阵容窗：默认按游戏前台自动展示，手动显隐优先，编辑期间不自动收起。
 //
 // 每次变化都广播一条 `hud-state`：应用栏那两枚按钮、自检面板、托盘菜单勾选都跟着它走。
 
@@ -469,10 +521,16 @@ pub(crate) fn live_visible_now(app: &tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn lineup_visible_now(app: &tauri::AppHandle) -> bool {
+    win_of(app, LINEUP_LABEL)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
 /// 显示信息窗：按记住的位置 / 尺寸摆好再 `show()`（**不抢焦点**：只 show，从不 set_focus）。
 fn show_info(app: &tauri::AppHandle) -> Result<(), String> {
     // 「贴实况窗左边」按**实况窗将要落的那里**算（实况窗这会儿可能正因为游戏不在前台而藏着）
-    let live_at = plan_hud(app, last_content_h(), saved_pos(app))
+    let live_at = plan_hud(app, HUD_LABEL, false)
         .ok()
         .map(|p| (p.x, p.y));
     let plan = plan_info(app, live_at)?;
@@ -511,7 +569,7 @@ fn hide_info(app: &tauri::AppHandle) {
 
 /// 显示实况窗：按记住的位置与上次量到的高度摆好再 show。
 fn show_live(app: &tauri::AppHandle) -> Result<(), String> {
-    let plan = plan_hud(app, last_content_h(), saved_pos(app))?;
+    let plan = plan_hud(app, HUD_LABEL, false)?;
     apply_hud(app, HUD_LABEL, &plan)?;
     let hud = win_of(app, HUD_LABEL).ok_or("实况窗不存在")?;
     let _ = app.emit_to(HUD_LABEL, "hud-opened", ());
@@ -528,7 +586,7 @@ fn hide_live(app: &tauri::AppHandle) {
         let _ = hud.hide();
     }
     // 路线覆盖层跟着实况窗走（ADR-0071）：实况窗藏了却还留几条线在游戏画面上，只会让人以为画错了
-    crate::overlay::hide_now(app);
+    let _ = crate::overlay::hide_route_overlay(app.clone());
     log_line(app, "实况窗隐藏");
 }
 
@@ -547,6 +605,60 @@ pub fn apply_live(app: &tauri::AppHandle) {
         hide_live(app);
     }
     emit_state(app);
+}
+
+/// 自动展示、手动开关和切换视图都只操作同一个阵容窗。
+fn set_lineup(app: &tauri::AppHandle, visible: bool, editing: bool) -> Result<(), String> {
+    let win = win_of(app, LINEUP_LABEL).ok_or("阵容窗不存在")?;
+    if visible {
+        let was_editing = LINEUP_EDITING.load(Ordering::SeqCst);
+        // 重新打开编辑器时沿用用户已经拖好的大小。
+        if !editing || !was_editing {
+            let plan = plan_hud(app, LINEUP_LABEL, editing)?;
+            if editing != was_editing {
+                let (w, h) = if editing {
+                    (plan.w.min(LINEUP_EDIT_WIDTH_MIN), plan.h.min(LINEUP_EDIT_HEIGHT_MIN))
+                } else {
+                    (INFO_WIDTH_MIN, LINEUP_HEIGHT_MIN)
+                };
+                win.set_min_size(Some(tauri::LogicalSize::new(w, h)))
+                    .map_err(|e| e.to_string())?;
+                win.set_resizable(editing).map_err(|e| e.to_string())?;
+                win.set_focusable(editing).map_err(|e| e.to_string())?;
+            }
+            LINEUP_EDITING.store(editing, Ordering::SeqCst);
+            if let Err(e) = apply_hud(app, LINEUP_LABEL, &plan) {
+                LINEUP_EDITING.store(was_editing, Ordering::SeqCst);
+                return Err(e);
+            }
+        }
+        win.show().map_err(|e| e.to_string())?;
+        let _ = app.emit_to(LINEUP_LABEL, "hud-opened", ());
+    } else {
+        win.hide().map_err(|e| e.to_string())?;
+        let _ = crate::overlay::set_shop_overlay(app.clone(), None);
+    }
+    emit_state(app);
+    Ok(())
+}
+
+/// 阵容推荐跟随游戏前台与原有卡片偏好，独立于战斗窗的开关。
+pub fn apply_lineup_auto(app: &tauri::AppHandle, preference_changed: bool) {
+    if preference_changed {
+        LINEUP_AUTO.store(true, Ordering::SeqCst);
+    }
+    if !LINEUP_AUTO.load(Ordering::SeqCst)
+        || (LINEUP_EDITING.load(Ordering::SeqCst) && lineup_visible_now(app))
+    {
+        return;
+    }
+    let visible = live_allowed()
+        && with_cfg(app, |cfg, _| cfg.lineup_auto_enabled()).unwrap_or(true);
+    if visible != lineup_visible_now(app) {
+        if let Err(e) = set_lineup(app, visible, false) {
+            log_line(app, &format!("阵容窗显隐失败：{e}"));
+        }
+    }
 }
 
 /// 这一刻实况窗「该不该显示」的自动条件：游戏开着，且前台是游戏**或从游戏点过来的本 HUD**。
@@ -576,6 +688,8 @@ pub fn hud_state_of(app: &tauri::AppHandle) -> HudState {
     HudState {
         visible: live_visible_now(app),
         info_visible: info_visible_now(app),
+        lineup_visible: lineup_visible_now(app),
+        lineup_editing: LINEUP_EDITING.load(Ordering::SeqCst),
         live_wanted: live_wanted(),
         game_running: game_running(),
         game_foreground: game_foreground(),
@@ -726,7 +840,9 @@ pub fn start_foreground_watch(app: tauri::AppHandle) {
                 continue;
             }
             // 该藏、而且现在正显示着 → 先等一个去抖窗口再判一次
-            if !f.allows(SELF_FROM_GAME.load(Ordering::SeqCst)) && live_visible_now(&app) {
+            if !f.allows(SELF_FROM_GAME.load(Ordering::SeqCst))
+                && (live_visible_now(&app) || (LINEUP_AUTO.load(Ordering::SeqCst) && lineup_visible_now(&app)))
+            {
                 std::thread::sleep(Duration::from_millis(HIDE_AFTER_MS));
                 f = fg_snapshot();
                 if f == last {
@@ -744,6 +860,9 @@ pub fn start_foreground_watch(app: tauri::AppHandle) {
                 ),
             );
             apply_live(&app);
+            // 和手动切换视图串行，避免切出游戏时后台的旧判断盖掉刚打开的编辑窗。
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || apply_lineup_auto(&handle, false));
         }
     });
 }
@@ -868,6 +987,11 @@ pub fn wake(app: &tauri::AppHandle) {
             let _ = hud.set_always_on_top(true);
         }
     }
+    if lineup_visible_now(app) {
+        if let Some(lineup) = win_of(app, LINEUP_LABEL) {
+            let _ = lineup.set_always_on_top(true);
+        }
+    }
     if info_visible_now(app) {
         if let Some(info) = win_of(app, INFO_LABEL) {
             let _ = info.set_always_on_top(true);
@@ -886,14 +1010,14 @@ fn toggle_hud(app: &tauri::AppHandle) {
 
 // ---- 窗口移动 / 缩放：停手 400ms 后落盘（一次拖拽只写一次配置）----
 
-/// 把一次拖动后的坐标写进配置（`hud_pos` / `hud_info_pos`）。
+/// 把一次拖动后的坐标写进对应窗口的配置。
 fn save_window_pos(app: &tauri::AppHandle, target: PosTarget, x: i32, y: i32) {
     let done = with_cfg(app, |cfg, path| {
         let pos = PetPos { x, y };
-        if target == PosTarget::Live {
-            cfg.hud_pos = Some(pos);
-        } else {
-            cfg.hud_info_pos = Some(pos);
+        match target {
+            PosTarget::Live => cfg.hud_pos = Some(pos),
+            PosTarget::Lineup => cfg.hud_lineup_pos = Some(pos),
+            PosTarget::Info => cfg.hud_info_pos = Some(pos),
         }
         cfg.save(path)
     });
@@ -971,23 +1095,21 @@ fn start_info_size_saver(app: tauri::AppHandle) {
     });
 }
 
-fn note_window_moved(app: &tauri::AppHandle, target: PosTarget, x: i32, y: i32) {
+/// 窗口被移动（含我们自己的 `set_position`）：交给各自的落盘线程。
+pub fn note_moved(app: &tauri::AppHandle, label: &str, x: i32, y: i32) {
+    let target = match label {
+        HUD_LABEL => PosTarget::Live,
+        // 编辑器展开时可能被移回屏幕内，不能把这个落点写回推荐窗口。
+        LINEUP_LABEL if !LINEUP_EDITING.load(Ordering::SeqCst) => PosTarget::Lineup,
+        INFO_LABEL => PosTarget::Info,
+        _ => return,
+    };
     match POS_TX[target.index()].get() {
         Some(tx) => {
             let _ = tx.send((x, y));
         }
         None => log_line(app, "HUD 位置变化：落盘线程没起（忽略这一条）"),
     }
-}
-
-/// 实况窗被移动（含我们自己的 `set_position`）：交给落盘线程。
-pub fn note_moved(app: &tauri::AppHandle, x: i32, y: i32) {
-    note_window_moved(app, PosTarget::Live, x, y);
-}
-
-/// 信息窗被移动（同上）。
-pub fn note_info_moved(app: &tauri::AppHandle, x: i32, y: i32) {
-    note_window_moved(app, PosTarget::Info, x, y);
 }
 
 /// 信息窗被缩放：物理像素 → 逻辑像素后交给尺寸落盘线程。
@@ -1266,28 +1388,35 @@ pub fn start(app: tauri::AppHandle) {
 
 // ---- 命令（前端 `src/api.ts` 一一对应）----
 
-/// 打开 HUD（启动时 `setup` 调一次）：信息窗摆出来；实况窗按「意图 && 游戏前台」决定。
+/// 启动时显示信息窗，分别按两侧 HUD 的偏好和游戏前台状态决定是否展示。
 #[tauri::command]
 pub fn open_hud(app: tauri::AppHandle) -> Result<(), String> {
     show_info(&app)?;
     apply_live(&app);
+    apply_lineup_auto(&app, false);
     emit_state(&app);
     Ok(())
 }
 
-/// 前端量到的**实况窗**内容高度（逻辑像素）→ 窗口高度。宽度固定 320，不从这里传。
+/// 实况和阵容推荐各自上报内容高度。编辑器由用户缩放，忽略推荐视图迟到的测量值。
 ///
 /// 信息窗不走这条：它是用户自由缩放的窗口（ADR-0091 §5），尺寸由 `Resized` 事件落盘。
 #[tauri::command]
-pub fn resize_hud(app: tauri::AppHandle, height: f64) -> Result<(), String> {
+pub fn resize_hud(app: tauri::AppHandle, window: tauri::WebviewWindow, height: f64) -> Result<(), String> {
+    let label = window.label();
+    let content = match label {
+        HUD_LABEL => &LAST_CONTENT_H,
+        LINEUP_LABEL if !LINEUP_EDITING.load(Ordering::SeqCst) => &LINEUP_CONTENT_H,
+        _ => return Ok(()),
+    };
     if height.is_finite() && height > 0.0 {
-        LAST_CONTENT_H.store(height.to_bits(), Ordering::SeqCst);
+        content.store(height.to_bits(), Ordering::SeqCst);
     }
-    let plan = plan_hud(&app, height, saved_pos(&app))?;
-    apply_hud(&app, HUD_LABEL, &plan)
+    let plan = plan_hud(&app, label, false)?;
+    apply_hud(&app, label, &plan)
 }
 
-/// 两个窗口的状态（实况窗可见 / 意图 / 信息窗可见 / 游戏前台 / 热键 / 托盘）——前端据此画按钮与自检。
+/// 各窗口的状态，前端据此画按钮与自检。
 #[tauri::command]
 pub fn hud_state(app: tauri::AppHandle) -> HudState {
     hud_state_of(&app)
@@ -1298,6 +1427,17 @@ pub fn hud_state(app: tauri::AppHandle) -> HudState {
 pub fn hud_set_live(app: tauri::AppHandle, visible: bool) -> HudState {
     set_live_wanted(&app, visible);
     hud_state_of(&app)
+}
+
+/// 手动显隐优先于自动显示，关闭只隐藏窗口，不退出编辑。
+#[tauri::command]
+pub fn hud_set_lineup(app: tauri::AppHandle, visible: bool, editing: bool) -> Result<HudState, String> {
+    let manual_toggle = !visible || !lineup_visible_now(&app);
+    set_lineup(&app, visible, editing)?;
+    if manual_toggle {
+        LINEUP_AUTO.store(false, Ordering::SeqCst);
+    }
+    Ok(hud_state_of(&app))
 }
 
 /// 「最小化到托盘」：藏信息窗。回来的路是托盘图标（左键）或 `Ctrl+Alt+H`。
@@ -1313,6 +1453,7 @@ pub fn hud_hide_info(app: tauri::AppHandle) -> HudState {
 pub fn hud_drag(app: tauri::AppHandle, label: String) -> Result<(), String> {
     let target = match label.as_str() {
         "hud" => HUD_LABEL,
+        "hud-lineup" => LINEUP_LABEL,
         "hud-info" => INFO_LABEL,
         other => return Err(format!("不支持拖动的窗口：{other}")),
     };
@@ -1328,6 +1469,30 @@ pub fn hud_drag_end() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lineup_and_live_have_separate_default_positions_and_heights() {
+        let mon = (0, 0, 1920, 1080);
+        let live = fit_hud(mon, 1.0, None, HUD_WIDTH, 55.0, false, false);
+        let lineup = fit_hud(mon, 1.0, None, LINEUP_WIDTH, 55.0, true, false);
+        assert_eq!((live.x, live.y, live.w, live.h), (1576, 24, 320.0, 120.0));
+        assert_eq!((lineup.x, lineup.y, lineup.w, lineup.h), (24, 24, 360.0, 55.0));
+        let folded = fit_hud(mon, 1.0, None, LINEUP_WIDTH, 20.0, true, false);
+        assert_eq!(folded.h, 48.0);
+    }
+
+    #[test]
+    fn lineup_editor_fits_monitor_and_recommendation_restores_compact_bounds() {
+        let mon = (0, 0, 1920, 1080);
+        let pos = Some(PetPos { x: 1500, y: 700 });
+        let edit = fit_hud(mon, 1.0, pos.clone(), LINEUP_WIDTH, 180.0, true, true);
+        assert_eq!((edit.x, edit.y, edit.w, edit.h), (1160, 260, 760.0, 820.0));
+        let rec = fit_hud(mon, 1.0, pos, LINEUP_WIDTH, 180.0, true, false);
+        assert_eq!((rec.x, rec.y, rec.w, rec.h), (1500, 700, 360.0, 180.0));
+
+        let side = fit_hud((-1200, 0, 1200, 900), 1.5, None, LINEUP_WIDTH, 55.0, true, true);
+        assert_eq!((side.x, side.y, side.w, side.h), (-1164, 36, 752.0, 552.0));
+    }
 
     /// 信息窗尺寸夹取：给什么都不许低于最小值、不许超出显示器。
     #[test]

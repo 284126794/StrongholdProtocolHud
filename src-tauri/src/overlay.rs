@@ -48,7 +48,6 @@ enum Change {
     Route(Option<Value>),
     Shop(Vec<Value>),
     Follow,
-    Clear,
 }
 
 impl OverlayState {
@@ -58,10 +57,6 @@ impl OverlayState {
             Change::Route(payload) => self.payload = payload,
             Change::Shop(items) => self.shop = items,
             Change::Follow => {}
-            Change::Clear => {
-                self.payload = None;
-                self.shop.clear();
-            }
         }
         self.visible = self.payload.is_some() || !self.shop.is_empty();
         if !self.visible {
@@ -249,11 +244,6 @@ fn apply(app: &AppHandle, change: Change, rect: Option<RectOut>) -> Result<Overl
     Ok(next)
 }
 
-/// HUD 隐藏 / 退出时清空两层。
-pub fn hide_now(app: &AppHandle) {
-    let _ = apply(app, Change::Clear, None);
-}
-
 /// 把路线铺到游戏画面上。
 #[tauri::command]
 pub fn show_route_overlay(app: AppHandle, payload: Value) -> Result<OverlayState, String> {
@@ -314,7 +304,7 @@ fn shop_pause(client: Option<RectOut>, monitor: Option<RectOut>) -> Option<Strin
     ))
 }
 
-/// null 停用；空数组仍检查尺寸，实况窗可在没有命中时展示暂停原因。
+/// null 停用；空数组仍检查尺寸，阵容窗可在没有命中时展示暂停原因。
 #[tauri::command]
 pub fn set_shop_overlay(
     app: AppHandle,
@@ -334,8 +324,7 @@ pub fn set_shop_overlay(
         if foreground
             && pause.is_none()
             && !items.is_empty()
-            && crate::hud::live_wanted()
-            && crate::hud::live_visible_now(&app)
+            && crate::hud::lineup_visible_now(&app)
         {
             targets = items;
             rect = client;
@@ -358,7 +347,7 @@ pub fn route_overlay_state() -> OverlayState {
 pub fn start_watch(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(1000));
-        // 提示可见时实况窗每秒重新核对游戏客户区，由它负责跟随。
+        // 提示可见时阵容窗每秒重新核对游戏客户区，由它负责跟随。
         if !LAST.lock().is_ok_and(|s| s.visible && s.shop.is_empty()) {
             continue;
         }
@@ -408,7 +397,9 @@ mod tests {
         state.update(Change::Follow, Some(WINDOW));
         assert_eq!(state.rect, Some(WINDOW));
         state.update(Change::Shop(items), Some(SIDE));
-        state.update(Change::Clear, None);
+        state.update(Change::Route(None), None);
+        assert!(state.visible && !state.shop.is_empty());
+        state.update(Change::Shop(Vec::new()), None);
         state.update(Change::Follow, Some(WINDOW));
         assert!(!state.visible && state.payload.is_none() && state.shop.is_empty());
         assert_eq!(state.rect, None);

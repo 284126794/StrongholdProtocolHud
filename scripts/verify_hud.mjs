@@ -55,21 +55,33 @@ const lineupModelKernel = await import(new URL("../src/lineupModel.ts", import.m
 // 棋子图鉴纯内核（ADR-0089 / ADR-0245）
 const chessDexKernel = await import(new URL("../src/chessDex.ts", import.meta.url).href);
 
-// ── 1. 窗口：实况窗 + 信息窗 + 覆盖层（ADR-0091）──
+// ── 1. 窗口：实况窗 + 阵容窗 + 信息窗 + 覆盖层（ADR-0262）──
 const conf = JSON.parse(read("src-tauri", "tauri.conf.json"));
 const windows = conf.app?.windows ?? [];
-// 宽度只有两个来源：实况窗 `HUD_WIDTH`（固定）+ 信息窗 `INFO_WIDTH_DEFAULT`（缺省，用户可拖），
+// 窗口初始宽度由 hud.rs 提供，
 // 窗口参数与预览宽度都跟着它们走，这里不写死数字 —— 改一处，谁没跟上就被这条断言抓住。
 const hudRs = read("src-tauri", "src", "hud.rs");
 const HUD_WIDTH = Number(/pub const HUD_WIDTH: f64 = ([\d.]+);/.exec(hudRs)?.[1]);
 const INFO_WIDTH = Number(/pub const INFO_WIDTH_DEFAULT: f64 = ([\d.]+);/.exec(hudRs)?.[1]);
-const LABELS = ["hud", "hud-info", "hud-overlay"];
+const LINEUP_WIDTH = Number(/pub const LINEUP_WIDTH: f64 = ([\d.]+);/.exec(hudRs)?.[1]);
+const LABELS = ["hud", "hud-lineup", "hud-info", "hud-overlay"];
 check(
-  "三个窗口都在 tauri.conf.json 里，顺序与 label 对得上",
+  "四个窗口都在 tauri.conf.json 里，顺序与 label 对得上",
   JSON.stringify(windows.map((w) => w.label)) === JSON.stringify(LABELS),
   windows.map((w) => w.label).join(" / "),
 );
 const liveConf = windows.find((w) => w.label === "hud") ?? {};
+const lineupConf = windows.find((w) => w.label === "hud-lineup") ?? {};
+check(
+  "阵容窗紧凑置顶，推荐不抢焦点，切换编辑后可输入和缩放",
+  lineupConf.width === LINEUP_WIDTH &&
+    lineupConf.focusable === false && lineupConf.focus === false &&
+    lineupConf.minHeight === Number(/pub const LINEUP_HEIGHT_MIN: f64 = ([\d.]+);/.exec(hudRs)?.[1]) &&
+    hudRs.includes("win.set_focusable(editing)") &&
+    lineupConf.visible === false && lineupConf.transparent === true &&
+    lineupConf.alwaysOnTop === true && lineupConf.decorations === false &&
+    lineupConf.skipTaskbar === true && hudRs.includes("win.set_resizable(editing)"),
+);
 const infoConf = windows.find((w) => w.label === "hud-info") ?? {};
 check(
   `实况窗 hud：${HUD_WIDTH} 宽固定（hud.rs::HUD_WIDTH）/ 透明 / 置顶 / 无边框 / 不进任务栏 / 不可缩放 / 不抢焦点 / 初始隐藏`,
@@ -121,8 +133,9 @@ check(
     typeof overlayConf.height === "number",
 );
 check(
-  `浏览器预览：实况窗钉 ${HUD_WIDTH}、信息窗钉 ${INFO_WIDTH}（style.css 与 hud.rs 两个宽度常量对拍）`,
-  new RegExp(`#app \\{\\s*width: ${HUD_WIDTH}px`).test(read("src", "style.css")) &&
+  `浏览器预览：实况窗 ${HUD_WIDTH}、阵容推荐 ${LINEUP_WIDTH}、信息窗 ${INFO_WIDTH}`,
+  read("src", "style.css").includes(`data-window="hud-lineup"] #app {\n  width: ${LINEUP_WIDTH}px`) &&
+    new RegExp(`#app \\{\\s*width: ${HUD_WIDTH}px`).test(read("src", "style.css")) &&
     new RegExp(`data-window="hud-info"\\] #app \\{\\s*width: ${INFO_WIDTH}px`).test(read("src", "style.css")),
 );
 check(
@@ -130,26 +143,27 @@ check(
   conf.identifier === "com.arknights.strongholdhud" && conf.productName === "StrongholdProtocolHud",
 );
 check(
-  "capabilities 放行了三个窗口",
+  "capabilities 放行了四个窗口",
   JSON.stringify((JSON.parse(read("src-tauri", "capabilities", "default.json")).windows ?? []).sort()) ===
     JSON.stringify([...LABELS].sort()),
 );
 
-// ── 2. 前端入口：三条独立 import()（ADR-0013 的压缩器合并坑）──
+// ── 2. 前端入口：四条独立 import()（ADR-0013 的压缩器合并坑）──
 const mainSrc = read("src", "main.ts");
 const loaderBlock = mainSrc.match(/const rootLoaders[^{]*\{([\s\S]*?)\n\};/)?.[1] ?? "";
 check(
-  "main.ts 里每个 label 各占一处独立 import()：两个记录板窗口 → HudApp.vue，覆盖层 → StageOverlay.vue",
+  "main.ts 里每个 label 各占一处独立 import()：三个记录板窗口 → HudApp.vue，覆盖层 → StageOverlay.vue",
   /"?hud"?\s*:\s*\(\)\s*=>\s*import\("\.\/components\/HudApp\.vue"\)/.test(loaderBlock) &&
     /"?hud-info"?\s*:\s*\(\)\s*=>\s*import\("\.\/components\/HudApp\.vue"\)/.test(loaderBlock) &&
+    /"hud-lineup"\s*:\s*\(\)\s*=>\s*import\("\.\/components\/HudApp\.vue"\)/.test(loaderBlock) &&
     /"?hud-overlay"?\s*:\s*\(\)\s*=>\s*import\("\.\/components\/StageOverlay\.vue"\)/.test(loaderBlock) &&
-    (loaderBlock.match(/=>\s*import\(/g) ?? []).length === 3,
+    (loaderBlock.match(/=>\s*import\(/g) ?? []).length === 4,
 );
 // 自检只有一颗，而且**在信息窗标题栏里**（用户 2026-11-29：「把自检挪到标题栏里去，别在界面上挡信息」）：
 // 以前它是 main.ts 里另一份 `createApp` 的 fixed 胶囊，压在最左下角、会盖住记录板最后一行。
 // 实况窗默认穿透、点不到按钮，所以那颗胶囊只长在不穿透的信息窗上（ADR-0091 §4）。
 const hudSrc = read("src", "components", "HudApp.vue");
-const headAt = hudSrc.indexOf('<header v-if="!IS_LIVE" class="ia-bar"');
+const headAt = hudSrc.indexOf('<header v-if="IS_INFO" class="ia-bar"');
 const headEnd = hudSrc.indexOf("</header>", headAt);
 const selfAt = hudSrc.indexOf("<HudSelfCheck");
 check(
@@ -157,7 +171,7 @@ check(
   headAt > 0 && selfAt > headAt && selfAt < headEnd && !/HudSelfCheck/.test(mainSrc),
 );
 
-// ── 3. 块的台账与两个窗口的划分（ADR-0091）──
+// ── 3. 块的台账与三个窗口的划分（ADR-0262）──
 const sectionsSrc = read("src", "hudSections.ts");
 // 只认 `HUD_SECTIONS` 那一段里的 id：同一份文件后面还有 `LIVE_CARDS`（ADR-0143）的卡片台账
 const sectionsBlock = sectionsSrc.slice(
@@ -166,20 +180,23 @@ const sectionsBlock = sectionsSrc.slice(
 );
 const ids = [...sectionsBlock.matchAll(/id:\s*"([a-z]+)"/g)].map((m) => m[1]);
 const TEN = ["status", "bonds", "lineup", "bounty", "output", "enemies", "chess", "records", "lineups", "debug"];
-const LIVE_IDS = ["status", "bonds", "lineup", "bounty", "output"];
-const INFO_IDS = ["enemies", "chess", "records", "lineups", "debug"];
+const LIVE_IDS = ["status", "bonds", "bounty", "output"];
+const INFO_IDS = ["enemies", "chess", "records", "debug"];
 const groupOfId = (id) =>
-  new RegExp(`id: "${id}"[\\s\\S]{0,240}?group: "(live|info)"`).exec(sectionsSrc)?.[1];
+  new RegExp(`id: "${id}"[\\s\\S]{0,240}?group: "(live|info|lineup)"`).exec(sectionsSrc)?.[1];
 check("台账里有十块，渲染顺序与 id 对得上", JSON.stringify(ids) === JSON.stringify(TEN), ids.join(","));
 check(
-  "十块按 5 / 5 分给实况窗（游戏状态 / 盟约 / 阵容推荐 / 悬赏 / 输出）与信息窗（图鉴 / 记录 / 阵容编辑 / 转储）",
-  LIVE_IDS.every((id) => groupOfId(id) === "live") && INFO_IDS.every((id) => groupOfId(id) === "info"),
+  "阵容窗仅承载推荐和编辑，实况窗与信息窗各自保留四块",
+  LIVE_IDS.every((id) => groupOfId(id) === "live") && INFO_IDS.every((id) => groupOfId(id) === "info") &&
+    ["lineup", "lineups"].every((id) => groupOfId(id) === "lineup"),
   TEN.map((id) => `${id}=${groupOfId(id)}`).join(" "),
 );
 check(
-  "hud.rs 的两个窗口常量与台账同源；PaneKind / 浮窗 / 收起那一套彻底没了",
+  "hud.rs 的三个窗口常量与台账同源，旧浮窗布局已删除",
   /pub const HUD_LABEL: &str = "hud";/.test(hudRs) &&
     /pub const INFO_LABEL: &str = "hud-info";/.test(hudRs) &&
+    /pub const LINEUP_LABEL: &str = "hud-lineup";/.test(hudRs) &&
+    /export const HUD_LINEUP_LABEL = "hud-lineup";/.test(sectionsSrc) &&
     /export const HUD_LIVE_LABEL = "hud";/.test(sectionsSrc) &&
     /export const HUD_INFO_LABEL = "hud-info";/.test(sectionsSrc) &&
     !/PaneKind|PANE_LAST_H|PANE_FOLDED|PANE_FOLD_H|reconcile_panes|dock_pane/.test(hudRs),
@@ -211,13 +228,14 @@ check(
     /infoTab === 'enemies'/.test(hudSrc) &&
     /infoTab === 'chess'/.test(hudSrc) &&
     /infoTab === 'records'/.test(hudSrc) &&
-    /infoTab === 'lineups'/.test(hudSrc) &&
+    !/infoTab === 'lineups'/.test(hudSrc) &&
     /infoTab === 'dump'/.test(hudSrc),
 );
 check(
-  "Tab 台账：四个常驻（含右侧阵容编辑）+ 转储只在开发构建出现（ADR-0092 §3 / ADR-0142 / ADR-0244）",
+  "信息窗保留图鉴与记录，阵容入口独立，转储只在开发构建出现",
   /devOnly: true/.test(hudSrc) &&
-    /\{ id: "lineups", label: "阵容编辑" \}/.test(hudSrc) &&
+    !/\{ id: "lineups", label: "阵容编辑" \}/.test(hudSrc) &&
+    hudSrc.includes('v-if="showsHere(\'lineups\')" v-show="lineupEditing"') &&
     !/\{ id: "settings"/.test(hudSrc) &&
     /filter\(\(t\) => !t\.devOnly \|\| DEV_BUILD\)/.test(hudSrc) &&
     /infoTab === 'dump' && DEV_BUILD/.test(hudSrc),
@@ -298,9 +316,9 @@ check(
       .matchAll(/id: "([a-z]+)"/g),
   ].map((m) => m[1]);
   check(
-    "实况窗卡片台账：七张按渲染顺序（ADR-0143 / 0176 / 0244）",
+    "战斗实况的六张卡片按渲染顺序排列，阵容单独管理（ADR-0262）",
     JSON.stringify(liveIds) ===
-      JSON.stringify(["boss", "bonds", "lineup", "rounds", "mobs", "output", "bounty"]) &&
+      JSON.stringify(["boss", "bonds", "rounds", "mobs", "output", "bounty"]) &&
       /export const LIVE_WIDTH_DEFAULT = 320;/.test(sections) &&
       /export const LIVE_WIDTH_MIN = 260;/.test(sections) &&
       /export const LIVE_WIDTH_MAX = 480;/.test(sections) &&
@@ -333,7 +351,7 @@ check(
       /hud::apply_live_width\(&app\)/.test(read("src-tauri", "src", "lib.rs")) &&
       /pub fn apply_live_width\(app: &tauri::AppHandle\)/.test(read("src-tauri", "src", "hud.rs")) &&
       /fn live_width\(app: &tauri::AppHandle\) -> f64/.test(read("src-tauri", "src", "hud.rs")) &&
-      /let want_w = live_width\(app\);/.test(read("src-tauri", "src", "hud.rs")) &&
+      /let want_w = if lineup \{ LINEUP_WIDTH \} else \{ live_width\(app\) \};/.test(hudRs) &&
       /let live_w_px = \(live_width\(app\) \* scale\)\.round\(\)/.test(read("src-tauri", "src", "hud.rs")) &&
       /listen<\{ width: number \| null; cards: Record<string, LiveCardPref> \| null \}>\(\s*"live-layout"/.test(
         read("src", "components", "HudApp.vue"),
@@ -341,8 +359,10 @@ check(
   );
 
   check(
-    "实况窗卡片：每块都有 liveCardOn 门控、默认折叠读 folded、设置组有宽度滑杆与七行开关（ADR-0143）",
-    (hudSrc.match(/liveCardOn\('/g) ?? []).length >= 7 &&
+    "战斗卡片逐项显隐、至少保留一张，阵容窗的自动显示与折叠偏好独立",
+    liveIds.every((id) => hudSrc.includes("liveCardOn('" + id + "')")) &&
+      hudSrc.includes("toggleLiveCard('lineup')") &&
+      hudSrc.includes("toggleLiveCardFolded('lineup')") &&
       /function liveCardOn\(id: LiveCardId\): boolean/.test(hudSrc) &&
       /function liveCardFoldedDefault\(id: LiveCardId\): boolean/.test(hudSrc) &&
       /return picked === undefined \? liveCardFoldedDefault\(key\) : picked === true;/.test(hudSrc) &&
@@ -582,7 +602,7 @@ check(
         apiSrc,
       ) &&
       /listen<LiveAppearance \| null>\("live-appearance"/.test(hudSrc2) &&
-      /if \(IS_LIVE && !IS_OBS\) config\.liveAppearance = e\.payload \?\? null;/.test(
+      /if \(!IS_INFO && !IS_OBS\) config\.liveAppearance = e\.payload \?\? null;/.test(
         hudSrc2,
       ) &&
       /ADR-0236/.test(adr),
@@ -644,9 +664,10 @@ check(
       /ADR-0240/.test(adr5),
   );
   check(
-    "实况窗外观只挂桌面实况窗：liveLookActive = IS_LIVE && !IS_OBS，根节点 style + data-lv-style；颜色变量走 --lv-fg-*（ADR-0236 / 0237）",
+    "战斗与阵容推荐沿用桌面卡片外观，编辑视图和 OBS 不受影响（ADR-0262）",
     /const liveLook = computed\(\(\) => normalizeLiveAppearance\(config\.liveAppearance\)\);/.test(hudSrc2) &&
-      /const liveLookActive = IS_LIVE && !IS_OBS;/.test(hudSrc2) &&
+      hudSrc2.includes("const liveLookActive = computed(() => compactHud.value && !IS_OBS);") &&
+      hudSrc2.includes("IS_LIVE || (IS_LINEUP && !lineupEditing.value)") &&
       /:style="liveLookStyle"\s*\n\s*v-bind="liveLookAttrs"/.test(hudSrc2) &&
       /function patchLiveAppearance\(next: LiveAppearance\): Promise<void>/.test(hudSrc2) &&
       /let liveAppearancePending: LiveAppearance \| null = null;/.test(hudSrc2) &&
@@ -1052,7 +1073,7 @@ check(
       /hud::hud_hide_info,/.test(libSrc) &&
       /invoke<HudState>\("hud_set_live", \{ visible \}\)/.test(apiSrc) &&
       /invoke<HudState>\("hud_hide_info"\)/.test(apiSrc) &&
-      /@click="toggleLiveWanted"[\s\S]{0,140}?hud/.test(hudSrc) &&
+      /@click="toggleLiveWanted"[\s\S]{0,140}?战斗/.test(hudSrc) &&
       // 「最小化」那枚是图标按钮（ADR-0142），名字只留在 title 里
       /title="最小化到托盘（点托盘图标或 Ctrl\+Alt\+H 回来）"[\s\S]{0,40}?@click="hideToTray"/.test(hudSrc) &&
       // ⑥ 状态广播 + 前端整份替换
@@ -1220,6 +1241,20 @@ check(
 
 // ── 4c. 路线与商店共用覆盖层（ADR-0071、0254）──
 const overlayRs = read("src-tauri", "src", "overlay.rs");
+check(
+  "阵容窗独立显隐、拖动和定高，战斗窗隐藏只清路线，阵容窗隐藏只清抓卡",
+  registered.includes("hud_set_lineup") &&
+    read("src", "api.ts").includes('invoke<HudState>("hud_set_lineup", { visible, editing })') &&
+    hudSrc.includes('setLineupWindow(!winState?.lineupVisible)') &&
+    hudSrc.includes('setLineupWindow(true, true)') && hudSrc.includes('setLineupWindow(true, false)') &&
+    hudSrc.includes('IS_LINEUP ? "hud-lineup" : "hud"') &&
+    hudRs.includes('"hud-lineup" => LINEUP_LABEL') && hudRs.includes('LINEUP_CONTENT_H') &&
+    hudRs.includes('cfg.hud_lineup_pos = Some(pos)') && libSrc.includes('cur.hud_lineup_pos =') &&
+    hudRs.includes("overlay::hide_route_overlay(") && hudRs.includes("overlay::set_shop_overlay(") &&
+    /if \(IS_LINEUP && !IS_OBS\) \{\s*const shopOverlayItems/.test(hudSrc) &&
+    hudSrc.includes("!shopOverlayEnabled.value || !winState.value?.lineupVisible") &&
+    overlayRs.includes("crate::hud::lineup_visible_now(&app)") && !overlayRs.includes("crate::hud::live_visible_now"),
+);
 check(
   "覆盖层：hud-overlay 窗 + 路线与商店命令注册 + 点击穿透 + 按 Arknights 客户区摆位 + 1 s 跟随",
   /const OVERLAY_LABEL: &str = "hud-overlay"/.test(overlayRs) &&
@@ -7029,12 +7064,20 @@ check(
       /<\/button>\s*<[^>]*class="lt-acts"[\s\S]*?v-if="expandedIds\.has\(p\.id\)"/.test(lineupTabTpl),
   );
   check(
-    "实况窗阵容推荐卡边界（ADR-0244 §4）：仅桌面实况窗渲染（!IS_OBS）、DOM 内自绘下拉（无原生 <select>）、遵守 ADR-0063",
-    /showsHere\('lineup'\) && !IS_OBS && liveCardOn\('lineup'\)/.test(hudSrc) &&
+    "阵容推荐卡只在桌面阵容窗推荐视图渲染，DOM 内自绘下拉，遵守 ADR-0063",
+    /showsHere\('lineup'\) && !IS_OBS && !lineupEditing/.test(hudSrc) &&
       /role="listbox"/.test(liveLineupBlock) &&
       !/<select\b/.test(liveLineupBlock) &&
       !/点一下|点击|抓包 300|ADR-0244/.test(lineupTabTpl) &&
       !/点一下|点击|抓包 300|ADR-0244/.test(liveLineupBlock),
+  );
+  check(
+    "编辑长选区默认收起，限制与上限规则均提供加分选项（ADR-0261）",
+    ["限制条件", "首领 / 特训", "上限变化", "阵容干员需求", "装备需求", "道中抓卡"].every((text) =>
+      lineupTabTpl.match(/<details\b[^>]*>\s*<summary\b[^>]*>[\s\S]*?<\/summary>/g)
+        ?.some((block) => !/<details\b[^>]*\sopen\b/.test(block) && block.includes(text)),
+    ) &&
+      (lineupTabTpl.match(/sign < 0 \? "加分" : "扣分"/g) ?? []).length === 2,
   );
   check(
     "道中抓卡编辑与实况窗提醒接线（ADR-0248），遵守 ADR-0063",
@@ -8067,7 +8110,7 @@ check(
   );
 }
 
-// ── 阵容分数制（ADR-0251） ──
+// ── 阵容分数制（ADR-0251、0261） ──
 {
   const {
     encodeLineupShareCode, evaluateLineup, exportLineupsJson, formatExclusionSummary,
@@ -8147,9 +8190,53 @@ check(
       recommendLineups([automatic, zero], ctx).available.map((e) => e.effectiveScore).join() === "0,-20" &&
       evaluateLineup(automatic, { ...ctx, scoreMode: false }).effectiveTier === "T6",
   );
-  const saved = [preset, zero, automatic];
+  const [bonus, mixed] = normalizeLineupPresets([{
+    ...preset, id: "bonus",
+    penalties: Object.fromEntries(Object.entries(preset.penalties).map(([key, value]) => [key, -value])),
+    bondGroups: [{ ...preset.bondGroups[0], penalty: -7 }],
+    memberGroups: [{ ...preset.memberGroups[0], penalty: -8 }],
+    ceilingRules: [{ ...preset.ceilingRules[0], penalty: -25 }, preset.ceilingRules[1]],
+  }, {
+    id: "mixed", tier: "T1", score: -1, avoidBossIds: ["boss_1"], avoidEnemyTypes: ["FLY"],
+    penalties: { "avoidBossIds:boss_1": -15, "avoidEnemyTypes:FLY": 5 },
+  }]);
+  const gained = evaluateLineup(bonus, ctx);
+  const blocked = evaluateLineup(bonus, { ...ctx, enemyTypes: ["FLY", "TIMES"] });
+  const mixedScore = evaluateLineup(mixed, ctx);
   check(
-    "阵容评分：分享码与 JSON 保留分数、档数、各类扣分及空值",
+    "阵容加分（ADR-0261）：八类限制各加一次，手填基础分优先，排除命中则不计分，梯度制照常排除",
+    !gained.excluded && gained.triggeredPenalties.length === 8 && gained.baseScore === 97 &&
+      gained.ceilingPenalty === -25 + 20 && gained.effectiveScore === 97 + 36 + 25 - 20 &&
+      blocked.excluded && blocked.totalPenalty === 0 && !formatLineupChanges(blocked, look, true).length &&
+      evaluateLineup(bonus, { ...ctx, scoreMode: false }).excluded,
+  );
+  check(
+    "分数排序（ADR-0261）：基础分仍非负，加扣混合按实际得分排序，未命中不调整",
+    mixed.score === undefined && mixedScore.baseScore === 80 && mixedScore.effectiveScore === 90 &&
+      evaluateLineup(mixed, { ...ctx, enemyTypes: [] }).effectiveScore === 95 &&
+      recommendLineups([defaults[1], mixed, defaults[0], bonus], ctx).available
+        .map((e) => e.preset.id).join() === "bonus,T0,mixed,T1",
+  );
+  const strongest = evaluateLineup({ ...bonus, ceilingCombine: "max" }, ctx);
+  const tied = [{ ...bonus.ceilingRules[0], penalty: -20 }, bonus.ceilingRules[1]];
+  const tiedPreset = { ...defaults[1], ceilingRules: tied, ceilingCombine: "max" };
+  check(
+    "上限不叠加（ADR-0261）：取绝对值最大的一项，同值按先后顺序，降档仍取最高档数",
+    strongest.ceilingPenalty === -25 && strongest.effectiveScore === 97 + 36 + 25 &&
+      evaluateLineup(tiedPreset, ctx).ceilingPenalty === -20 &&
+      evaluateLineup({ ...tiedPreset, ceilingRules: [...tied].reverse() }, ctx).ceilingPenalty === 20 &&
+      evaluateLineup(tiedPreset, { ...ctx, scoreMode: false }).effectiveTier === "T5",
+  );
+  const details = formatLineupChanges(strongest, look, true);
+  check(
+    "分数明细（ADR-0261）：单项、上限和合计均按实际变化标正负，零分不带符号",
+    formatLineupChanges(mixedScore, look, true).join() === "遇首领 boss_1（+15分）,忌特训 FLY（-5分）,合计 +10分" &&
+      details.some((line) => line.includes("（+25分）")) && details.includes("上限不叠加 · 计 +25分") &&
+      details.includes("合计 +61分") && formatLineupChanges(zeroEval, look, true).includes("合计 0分"),
+  );
+  const saved = [preset, zero, automatic, bonus, mixed];
+  check(
+    "阵容评分：分享码与 JSON 保留分数、档数、各类加扣分及空值",
     [encodeLineupShareCode(saved), exportLineupsJson(saved)].every((text) => {
       const parsed = parseLineupsImport(text);
       return parsed.ok && JSON.stringify(parsed.lineups) === JSON.stringify(saved);
