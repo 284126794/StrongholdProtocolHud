@@ -120,24 +120,25 @@ jobs:
           SPH_BUILD_COMMIT: ${{ github.sha }}
 
       # 必须在 tauri build 之后：找不到发行件会直接失败，不生成半份清单
-      - name: 校验和
+      - name: 按发布标签命名并生成校验和
+        id: assets
         run: pnpm checksums
 
       - name: 来源证明
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            src-tauri/target/release/stronghold-hud.exe
-            src-tauri/target/release/bundle/nsis/*-setup.exe
+            ${{ steps.assets.outputs.dir }}/${{ steps.assets.outputs.setup }}
+            ${{ steps.assets.outputs.dir }}/${{ steps.assets.outputs.portable }}
 
       - name: 上传构建产物（干跑也能取）
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ github.ref_name }}
           path: |
-            src-tauri/target/release/stronghold-hud.exe
-            src-tauri/target/release/bundle/nsis/*-setup.exe
-            SHA256SUMS.txt
+            ${{ steps.assets.outputs.dir }}/${{ steps.assets.outputs.setup }}
+            ${{ steps.assets.outputs.dir }}/${{ steps.assets.outputs.portable }}
+            ${{ steps.assets.outputs.dir }}/SHA256SUMS.txt
 
       - name: 建发布并挂资产
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
@@ -145,9 +146,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
-          if (-not $setup) { throw "找不到安装器" }
           $notes = ".github/release-notes/${{ github.ref_name }}.md"
+          $dir = "${{ steps.assets.outputs.dir }}"
           gh release create $env:GITHUB_REF_NAME `
-            $setup.FullName "src-tauri/target/release/stronghold-hud.exe" "SHA256SUMS.txt" `
+            "$dir/${{ steps.assets.outputs.setup }}" "$dir/${{ steps.assets.outputs.portable }}" "$dir/SHA256SUMS.txt" `
             --title $env:GITHUB_REF_NAME --notes-file $notes --verify-tag --latest

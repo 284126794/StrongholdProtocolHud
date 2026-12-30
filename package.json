@@ -1,8 +1,8 @@
 {
   "name": "stronghold-protocol-hud",
   "private": true,
-  "version": "0.10.0",
-  "releaseTag": "v0.2.5-10",
+  "version": "0.11.0",
+  "releaseTag": "v0.2.5-11",
   "type": "module",
   "description": "卫戍 HUD · 阵容版（StrongholdProtocolHud-Lineup）：明日方舟「卫戍协议」悬浮记录板与按 Ban 阵容推荐工具",
   "scripts": {

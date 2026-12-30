@@ -6821,16 +6821,24 @@ check(
     "ci.yml 说明改了：发行包改由 tag 上的 release.yml 构建，不再写「不在 CI 里」",
     /release\.yml/.test(ci) && !/不产发行包|发行包（exe \+ 安装器）与发行版冒烟\*\*不在 CI 里\*\*/.test(ci),
   );
-  // 正文和下载地址使用公开标签，安装器文件名使用内部版本号。
+  // ADR-0264：校验清单、来源证明、工作流产物和下载链接都使用公开标签。
   const notesRel = `.github/release-notes/${releaseTag}.md`;
   const notes = validTag && exists(notesRel) ? read(notesRel) : "";
-  const setup = `${conf.productName}_${version}_x64-setup.exe`;
+  const prefix = `${conf.productName}_${releaseTag}_x64`;
+  const checksums = read("scripts", "gen_checksums.mjs");
   check(
-    `Release 正文就绪（${notesRel}）：下载链接对应标签与安装版本，保留风险说明`,
+    "发布文件使用完整的阵容版标签，来源证明、产物和正式发布均取校验步骤的输出（ADR-0264）",
+    checksums.includes('`${productName}_${releaseTag}_x64`') &&
+      checksums.includes('`${productName}_${version}_x64-setup.exe`') &&
+      checksums.includes("process.env.GITHUB_OUTPUT") &&
+      ["setup", "portable"].every((file) => wf.split("steps.assets.outputs." + file).length === 4),
+  );
+  check(
+    `Release 正文就绪（${notesRel}）：下载文件名对应发布标签，保留风险说明`,
     /--notes-file/.test(wf) &&
       /release-notes\/\$\{\{ github\.ref_name \}\}\.md/.test(wf) &&
       /下哪个/.test(notes) &&
-      [setup, "stronghold-hud.exe", "SHA256SUMS.txt"].every((file) =>
+      [`${prefix}-setup.exe`, `${prefix}-portable.exe`, "SHA256SUMS.txt"].every((file) =>
         notes.includes(`/releases/download/${releaseTag}/${file}`),
       ) &&
       /风险自担/.test(notes),
